@@ -65,6 +65,8 @@ NUMBERED_SESSION_START_PATTERN = re.compile(
 ACTIVE_CHANNEL_DAYS = 30
 # ...and only if the previous session marker is at least this many days old.
 MIN_DAYS_BETWEEN_SESSIONS = 7
+# /start-next-session also posts in every text channel whose name ends with this.
+LOG_CHANNEL_SUFFIX = "log"
 
 HELLO_ENDPOINT = "https://pathofages.com/api/hello"
 
@@ -80,6 +82,18 @@ STAT_BLOCK_PATTERNS = [
 
 def is_stat_block(content: str) -> bool:
     return all(p.search(content) for p in STAT_BLOCK_PATTERNS)
+
+
+def previous_session_by_vote(numbers):
+    """Return (winning_number, its_votes, total_votes), or None if no votes.
+
+    The most common number wins; a tie goes to the highest tied number.
+    """
+    counts = collections.Counter(numbers)
+    if not counts:
+        return None
+    winner, votes = max(counts.items(), key=lambda item: (item[1], item[0]))
+    return winner, votes, sum(counts.values())
 
 
 @client.event
@@ -241,7 +255,7 @@ async def count_mrp_threads(interaction: discord.Interaction):
 
 @tree.command(
     name="start-next-session",
-    description="Post the next numbered START OF SESSION message in each active mech-rp channel",
+    description="Post the next numbered START OF SESSION message in active mech-rp channels and log channels",
 )
 async def start_next_session(interaction: discord.Interaction):
     await interaction.response.defer()
@@ -250,7 +264,7 @@ async def start_next_session(interaction: discord.Interaction):
         await interaction.followup.send("This command can only be used in a server.")
         return
 
-    channels = sorted(
+    mrp_channels = sorted(
         (
             c
             for c in interaction.guild.text_channels
@@ -258,53 +272,105 @@ async def start_next_session(interaction: discord.Interaction):
         ),
         key=lambda c: c.name,
     )
-    if not channels:
+    if not mrp_channels:
         await interaction.followup.send(
             f"No channels found starting with '{MRP_CHANNEL_PREFIX}'."
         )
         return
 
+    # Log channels also get the message, but don't vote on the session number
+    # and are posted to whether or not they have been active recently.
+    log_channels = sorted(
+        (
+            c
+            for c in interaction.guild.text_channels
+            if c.name.endswith(LOG_CHANNEL_SUFFIX)
+        ),
+        key=lambda c: c.name,
+    )
+    channels = mrp_channels + [c for c in log_channels if c not in mrp_channels]
+
     now = discord.utils.utcnow()
     cutoff = now - datetime.timedelta(days=ACTIVE_CHANNEL_DAYS)
     recent_session_cutoff = now - datetime.timedelta(days=MIN_DAYS_BETWEEN_SESSIONS)
-    lines = ["**Start of session:**"]
 
+    # Pass 1: for each channel, note whether it is active and find its most
+    # recent numbered session-start marker (newest-first).
+    info = {}  # channel -> (active, marker_number, marker_time)
+    no_access = []
     for channel in channels:
-        name = channel.name
         try:
-            # Skip channels with no message in the last ACTIVE_CHANNEL_DAYS days.
             latest = [m async for m in channel.history(limit=1)]
-            if not latest or latest[0].created_at < cutoff:
-                lines.append(f"  {name}: skipped (inactive {ACTIVE_CHANNEL_DAYS}+ days)")
-                continue
+            active = bool(latest) and latest[0].created_at >= cutoff
 
-            # Most recent numbered session-start marker (history is newest-first).
-            previous = None
-            previous_time = None
-            async for message in channel.history(limit=None):
+            if channel in mrp_channels:
+                # mech-rp channels vote, so search their whole history.
+                history = channel.history(limit=None)
+            else:
+                # Log channels don't vote; they only need the duplicate check,
+                # which looks at the last MIN_DAYS_BETWEEN_SESSIONS days.
+                history = channel.history(
+                    limit=None, after=recent_session_cutoff, oldest_first=False
+                )
+
+            number = None
+            marker_time = None
+            async for message in history:
                 match = NUMBERED_SESSION_START_PATTERN.search(message.content)
                 if match:
-                    previous = int(match.group(1))
-                    previous_time = message.created_at
+                    number = int(match.group(1))
+                    marker_time = message.created_at
                     break
-
-            if previous is None:
-                lines.append(f"  {name}: skipped (no numbered session marker found)")
-                continue
-
-            if previous_time > recent_session_cutoff:
-                lines.append(
-                    f"  {name}: skipped (session {previous} started within "
-                    f"{MIN_DAYS_BETWEEN_SESSIONS} days)"
-                )
-                continue
-
-            next_number = previous + 1
-            await channel.send(f"START OF SESSION {next_number}")
         except discord.Forbidden:
+            no_access.append(channel)
+            continue
+        info[channel] = (active, number, marker_time)
+
+    # The previous session number is decided by majority vote among every
+    # mech-rp channel that has a numbered marker (active or not).
+    vote = previous_session_by_vote(
+        info[c][1] for c in mrp_channels if c in info and info[c][1] is not None
+    )
+    if vote is None:
+        await interaction.followup.send(
+            "No numbered START OF SESSION message found in any "
+            f"'{MRP_CHANNEL_PREFIX}' channel, so there's no session number to continue from."
+        )
+        return
+
+    previous, votes, voters = vote
+    next_number = previous + 1
+    lines = [
+        f"**Start of session {next_number}** "
+        f"(previous session {previous}: {votes} of {voters} channels agree)"
+    ]
+
+    # Pass 2: post the next session number in each eligible channel.
+    for channel in channels:
+        name = channel.name
+        if channel in no_access:
             lines.append(f"  {name}: no access")
             continue
 
+        active, number, marker_time = info[channel]
+        if not active and channel not in log_channels:
+            lines.append(f"  {name}: skipped (inactive {ACTIVE_CHANNEL_DAYS}+ days)")
+            continue
+        if number is not None and number >= next_number:
+            lines.append(f"  {name}: skipped (already at session {number})")
+            continue
+        if marker_time is not None and marker_time > recent_session_cutoff:
+            lines.append(
+                f"  {name}: skipped (session {number} started within "
+                f"{MIN_DAYS_BETWEEN_SESSIONS} days)"
+            )
+            continue
+
+        try:
+            await channel.send(f"START OF SESSION {next_number}")
+        except discord.Forbidden:
+            lines.append(f"  {name}: no permission to post")
+            continue
         lines.append(f"  {name}: posted session {next_number}")
 
     await interaction.followup.send("\n".join(lines))
