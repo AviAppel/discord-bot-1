@@ -65,6 +65,8 @@ NUMBERED_SESSION_START_PATTERN = re.compile(
 ACTIVE_CHANNEL_DAYS = 30
 # ...and only if the previous session marker is at least this many days old.
 MIN_DAYS_BETWEEN_SESSIONS = 7
+# /start-next-session also posts in every text channel whose name ends with this.
+LOG_CHANNEL_SUFFIX = "log"
 
 HELLO_ENDPOINT = "https://pathofages.com/api/hello"
 
@@ -253,7 +255,7 @@ async def count_mrp_threads(interaction: discord.Interaction):
 
 @tree.command(
     name="start-next-session",
-    description="Post the next numbered START OF SESSION message in each active mech-rp channel",
+    description="Post the next numbered START OF SESSION message in active mech-rp channels and log channels",
 )
 async def start_next_session(interaction: discord.Interaction):
     await interaction.response.defer()
@@ -262,7 +264,7 @@ async def start_next_session(interaction: discord.Interaction):
         await interaction.followup.send("This command can only be used in a server.")
         return
 
-    channels = sorted(
+    mrp_channels = sorted(
         (
             c
             for c in interaction.guild.text_channels
@@ -270,18 +272,30 @@ async def start_next_session(interaction: discord.Interaction):
         ),
         key=lambda c: c.name,
     )
-    if not channels:
+    if not mrp_channels:
         await interaction.followup.send(
             f"No channels found starting with '{MRP_CHANNEL_PREFIX}'."
         )
         return
+
+    # Log channels also get the message, but don't vote on the session number
+    # and are posted to whether or not they have been active recently.
+    log_channels = sorted(
+        (
+            c
+            for c in interaction.guild.text_channels
+            if c.name.endswith(LOG_CHANNEL_SUFFIX)
+        ),
+        key=lambda c: c.name,
+    )
+    channels = mrp_channels + [c for c in log_channels if c not in mrp_channels]
 
     now = discord.utils.utcnow()
     cutoff = now - datetime.timedelta(days=ACTIVE_CHANNEL_DAYS)
     recent_session_cutoff = now - datetime.timedelta(days=MIN_DAYS_BETWEEN_SESSIONS)
 
     # Pass 1: for each channel, note whether it is active and find its most
-    # recent numbered session-start marker (history is newest-first).
+    # recent numbered session-start marker (newest-first).
     info = {}  # channel -> (active, marker_number, marker_time)
     no_access = []
     for channel in channels:
@@ -289,9 +303,19 @@ async def start_next_session(interaction: discord.Interaction):
             latest = [m async for m in channel.history(limit=1)]
             active = bool(latest) and latest[0].created_at >= cutoff
 
+            if channel in mrp_channels:
+                # mech-rp channels vote, so search their whole history.
+                history = channel.history(limit=None)
+            else:
+                # Log channels don't vote; they only need the duplicate check,
+                # which looks at the last MIN_DAYS_BETWEEN_SESSIONS days.
+                history = channel.history(
+                    limit=None, after=recent_session_cutoff, oldest_first=False
+                )
+
             number = None
             marker_time = None
-            async for message in channel.history(limit=None):
+            async for message in history:
                 match = NUMBERED_SESSION_START_PATTERN.search(message.content)
                 if match:
                     number = int(match.group(1))
@@ -303,9 +327,9 @@ async def start_next_session(interaction: discord.Interaction):
         info[channel] = (active, number, marker_time)
 
     # The previous session number is decided by majority vote among every
-    # channel that has a numbered marker (active or not).
+    # mech-rp channel that has a numbered marker (active or not).
     vote = previous_session_by_vote(
-        number for _, number, _ in info.values() if number is not None
+        info[c][1] for c in mrp_channels if c in info and info[c][1] is not None
     )
     if vote is None:
         await interaction.followup.send(
@@ -329,7 +353,7 @@ async def start_next_session(interaction: discord.Interaction):
             continue
 
         active, number, marker_time = info[channel]
-        if not active:
+        if not active and channel not in log_channels:
             lines.append(f"  {name}: skipped (inactive {ACTIVE_CHANNEL_DAYS}+ days)")
             continue
         if number is not None and number >= next_number:
