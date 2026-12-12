@@ -83,9 +83,14 @@ NATION_FIELDS_PATH = os.path.join(os.path.dirname(__file__), "nation_change_fiel
 with open(NATION_FIELDS_PATH, encoding="utf-8") as _fields_file:
     NATION_FIELDS = json.load(_fields_file)
 
-# Nation names for autocomplete are fetched from the site and reused for this long.
+# The nation list (names and overlords) for autocomplete is fetched from the
+# site and reused for this long.
 NATION_CACHE_SECONDS = 300
-_nation_cache = {"names": [], "fetched_at": 0.0}
+_nation_cache = {"nations": [], "fetched_at": 0.0}
+
+# Compliance levels a vassal can be set to (the site's schema also has "None",
+# which only applies to nations without an overlord).
+COMPLIANCE_LEVELS = ["Rebellious", "Defiant", "Neutral", "Compliant", "Loyal"]
 
 # Character titles by tier, loaded from titles.json (built from the PoA sheet)
 TITLES_PATH = os.path.join(os.path.dirname(__file__), "titles.json")
@@ -108,24 +113,103 @@ def poa_headers() -> dict:
     return {"X-API-Key": key} if key else {}
 
 
-async def get_nation_names() -> list:
-    """Nation names from the site, cached for NATION_CACHE_SECONDS. On a
-    failed fetch the last known list (possibly empty) is returned."""
+async def get_nations() -> list:
+    """Nations from the site as [{"name", "overlord"}] sorted by name, cached
+    for NATION_CACHE_SECONDS. "overlord" is "" for nations that aren't
+    vassals. On a failed fetch the last known list (possibly empty) is
+    returned."""
     now = time.monotonic()
-    if _nation_cache["names"] and now - _nation_cache["fetched_at"] < NATION_CACHE_SECONDS:
-        return _nation_cache["names"]
+    if _nation_cache["nations"] and now - _nation_cache["fetched_at"] < NATION_CACHE_SECONDS:
+        return _nation_cache["nations"]
     try:
         # Autocomplete must answer Discord within 3 seconds.
         timeout = aiohttp.ClientTimeout(total=2.5)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(NATION_LIST_ENDPOINT) as resp:
                 data = await resp.json()
-        names = sorted(n["name"] for n in data.get("nations", []) if n.get("name"))
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError):
-        return _nation_cache["names"]
-    _nation_cache["names"] = names
+        nations = sorted(
+            (
+                {"name": n["name"], "overlord": n.get("overlord") or ""}
+                for n in data.get("nations", [])
+                if n.get("name")
+            ),
+            key=lambda n: n["name"],
+        )
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError, KeyError, AttributeError):
+        return _nation_cache["nations"]
+    _nation_cache["nations"] = nations
     _nation_cache["fetched_at"] = now
-    return names
+    return nations
+
+
+async def get_nation_names() -> list:
+    return [n["name"] for n in await get_nations()]
+
+
+async def submit_nation_change(
+    interaction: discord.Interaction,
+    nation: str,
+    field: str,
+    label: str,
+    new_value: str,
+    reason: Optional[str],
+):
+    """File a change request on the site setting `field` of `nation` to
+    `new_value`, on behalf of whoever ran the command, and reply with the
+    result (publicly, apart from a missing API key)."""
+    if not poa_headers():
+        await interaction.response.send_message(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests.",
+            ephemeral=True,
+        )
+        return
+
+    await interaction.response.defer()
+
+    # The requester is always whoever ran the command.
+    payload = {
+        "user": str(interaction.user.id),
+        "data_type": "nations",
+        "name": nation,
+        "new_data": {field: new_value},
+    }
+    if reason:
+        payload["reason"] = reason
+
+    try:
+        async with aiohttp.ClientSession(timeout=POA_TIMEOUT) as session:
+            async with session.post(
+                CHANGE_REQUEST_ENDPOINT, json=payload, headers=poa_headers()
+            ) as resp:
+                status = resp.status
+                try:
+                    data = await resp.json()
+                except (aiohttp.ContentTypeError, ValueError):
+                    data = {}
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        await interaction.followup.send(f"Couldn't reach the Path of Ages site: {exc}")
+        return
+
+    nation_text = discord.utils.escape_markdown(nation)
+    if status == 201 and data.get("change_id"):
+        lines = [
+            f"{interaction.user.mention} requested a change to **{nation_text}**: "
+            f"{label} → **{new_value}**"
+        ]
+        if reason:
+            lines.append(f"Reason: {discord.utils.escape_markdown(reason)}")
+        lines.append(
+            f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>"
+        )
+        message = "\n".join(lines)
+    elif status == 401:
+        message = "The site rejected the bot's API key, so the request wasn't submitted."
+    else:
+        error = data.get("error") or f"unexpected response from the site (status {status})"
+        message = f"Change request for **{nation_text}** failed: {discord.utils.escape_markdown(error)}"
+
+    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
 
 
 def match_choices(options, current: str, limit: int = 25) -> list:
@@ -500,59 +584,63 @@ async def gov_laws(
             f"'{value}' isn't a valid {label}. Choose one of: {allowed}", ephemeral=True
         )
         return
-    if not poa_headers():
-        await interaction.response.send_message(
-            "The bot isn't set up with the site's API key (POA_API_KEY), "
-            "so it can't submit change requests.",
-            ephemeral=True,
-        )
-        return
 
-    await interaction.response.defer()
+    await submit_nation_change(interaction, nation, field.value, label, new_value, reason)
 
-    # The requester is always whoever ran the command.
-    payload = {
-        "user": str(interaction.user.id),
-        "data_type": "nations",
-        "name": nation,
-        "new_data": {field.value: new_value},
-    }
-    if reason:
-        payload["reason"] = reason
 
-    try:
-        async with aiohttp.ClientSession(timeout=POA_TIMEOUT) as session:
-            async with session.post(
-                CHANGE_REQUEST_ENDPOINT, json=payload, headers=poa_headers()
-            ) as resp:
-                status = resp.status
-                try:
-                    data = await resp.json()
-                except (aiohttp.ContentTypeError, ValueError):
-                    data = {}
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        await interaction.followup.send(f"Couldn't reach the Path of Ages site: {exc}")
-        return
+async def vassal_autocomplete(interaction: discord.Interaction, current: str):
+    # Only nations with an overlord. Typing an overlord's name also finds
+    # that overlord's vassals.
+    labels = {}
+    for n in await get_nations():
+        if n["overlord"]:
+            labels[f"{n['name']} (vassal of {n['overlord']})"] = n["name"]
+    return [
+        app_commands.Choice(name=label[:100], value=labels[label][:100])
+        for label in match_choices(list(labels), current)
+    ]
 
-    nation_text = discord.utils.escape_markdown(nation)
-    if status == 201 and data.get("change_id"):
-        lines = [
-            f"{interaction.user.mention} requested a change to **{nation_text}**: "
-            f"{label} → **{new_value}**"
-        ]
-        if reason:
-            lines.append(f"Reason: {discord.utils.escape_markdown(reason)}")
-        lines.append(
-            f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>"
-        )
-        message = "\n".join(lines)
-    elif status == 401:
-        message = "The site rejected the bot's API key, so the request wasn't submitted."
-    else:
-        error = data.get("error") or f"unexpected response from the site (status {status})"
-        message = f"Change request for **{nation_text}** failed: {discord.utils.escape_markdown(error)}"
 
-    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+@tree.command(
+    name="vassal-actions",
+    description="Request a change to a vassal nation's compliance (a moderator must approve it)",
+)
+@app_commands.describe(
+    vassal="The vassal nation to change",
+    compliance="The new compliance level",
+    reason="Why you're requesting this (optional)",
+)
+@app_commands.choices(
+    compliance=[app_commands.Choice(name=level, value=level) for level in COMPLIANCE_LEVELS]
+)
+@app_commands.autocomplete(vassal=vassal_autocomplete)
+async def vassal_actions(
+    interaction: discord.Interaction,
+    vassal: str,
+    compliance: app_commands.Choice[str],
+    reason: Optional[app_commands.Range[str, 1, 500]] = None,
+):
+    # Catch typos and non-vassals before filing anything, using the nation
+    # list autocomplete already loaded (fetching it here could miss Discord's
+    # 3-second deadline). If there's no list, leave the check to the site.
+    nations = _nation_cache["nations"]
+    if nations:
+        match = next((n for n in nations if n["name"] == vassal), None)
+        if match is None:
+            await interaction.response.send_message(
+                f"No nation named '{vassal}' was found on the site.", ephemeral=True
+            )
+            return
+        if not match["overlord"]:
+            await interaction.response.send_message(
+                f"'{vassal}' doesn't have an overlord, so it has no compliance to change.",
+                ephemeral=True,
+            )
+            return
+
+    await submit_nation_change(
+        interaction, vassal, "compliance", "Compliance", compliance.value, reason
+    )
 
 
 @tree.command(name="title", description="Roll a random character title of a given tier")
