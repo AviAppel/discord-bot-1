@@ -229,5 +229,13 @@
       "Savior",
       "Ravager"
     ]
+  },
+  "infamy": {
+    "label": "Infamy",
+    "type": "number"
+  },
+  "prestige": {
+    "label": "Prestige",
+    "type": "number"
   }
 }
