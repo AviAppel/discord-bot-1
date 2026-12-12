@@ -2,6 +2,7 @@ import asyncio
 import collections
 import datetime
 import json
+import math
 import os
 import random
 import re
@@ -77,8 +78,9 @@ CHANGE_REQUEST_ENDPOINT = f"{POA_BASE_URL}/api/change-request"
 NATION_LIST_ENDPOINT = f"{POA_BASE_URL}/api/hex-map/nation-list"
 POA_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
-# Nation fields players can request changes to, with their allowed values,
-# copied from the site's nation schema (json-data/schemas/nations.json).
+# Nation fields players can request changes to, copied from the site's nation
+# schema (json-data/schemas/nations.json). Most have a list of allowed
+# "choices"; fields with "type": "number" (infamy, prestige) take a number.
 NATION_FIELDS_PATH = os.path.join(os.path.dirname(__file__), "nation_change_fields.json")
 with open(NATION_FIELDS_PATH, encoding="utf-8") as _fields_file:
     NATION_FIELDS = json.load(_fields_file)
@@ -152,7 +154,7 @@ async def submit_nation_change(
     field: str,
     label: str,
     new_value: str,
-    reason: Optional[str],
+    reason: str,
 ):
     """File a change request on the site setting `field` of `nation` to
     `new_value`, on behalf of whoever ran the command, and reply with the
@@ -173,9 +175,8 @@ async def submit_nation_change(
         "data_type": "nations",
         "name": nation,
         "new_data": {field: new_value},
+        "reason": reason,
     }
-    if reason:
-        payload["reason"] = reason
 
     try:
         async with aiohttp.ClientSession(timeout=POA_TIMEOUT) as session:
@@ -193,16 +194,14 @@ async def submit_nation_change(
 
     nation_text = discord.utils.escape_markdown(nation)
     if status == 201 and data.get("change_id"):
-        lines = [
-            f"{interaction.user.mention} requested a change to **{nation_text}**: "
-            f"{label} → **{new_value}**"
-        ]
-        if reason:
-            lines.append(f"Reason: {discord.utils.escape_markdown(reason)}")
-        lines.append(
-            f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>"
+        message = "\n".join(
+            [
+                f"{interaction.user.mention} requested a change to **{nation_text}**: "
+                f"{label} → **{new_value}**",
+                f"Reason: {discord.utils.escape_markdown(reason)}",
+                f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
+            ]
         )
-        message = "\n".join(lines)
     elif status == 401:
         message = "The site rejected the bot's API key, so the request wasn't submitted."
     else:
@@ -220,12 +219,32 @@ def match_choices(options, current: str, limit: int = 25) -> list:
     return (starts + contains)[:limit]
 
 
+def is_number_field(field: str) -> bool:
+    return NATION_FIELDS[field].get("type") == "number"
+
+
 def canonical_choice(field: str, value: str):
     """The allowed value for `field` matching `value` ignoring case, or None."""
     for choice in NATION_FIELDS[field]["choices"]:
         if choice.lower() == value.strip().lower():
             return choice
     return None
+
+
+def parse_total(value: str):
+    """A new total typed by the user, e.g. "45", "1,200" or "2.5", as an int
+    when whole, else a float. None for anything else, including signed
+    values like "+5" or "-3", which look like changes rather than totals."""
+    text = value.strip().replace(",", "")
+    if not text or text[0] in "+-":
+        return None
+    try:
+        number = float(text)
+    except ValueError:
+        return None
+    if not math.isfinite(number):
+        return None
+    return int(number) if number.is_integer() else number
 
 
 def previous_session_by_vote(numbers):
@@ -546,7 +565,7 @@ async def nation_autocomplete(interaction: discord.Interaction, current: str):
 async def nation_value_autocomplete(interaction: discord.Interaction, current: str):
     # Suggest only the allowed values for the field already picked.
     field = getattr(interaction.namespace, "field", None)
-    if field not in NATION_FIELDS:
+    if field not in NATION_FIELDS or is_number_field(field):
         return []
     choices = match_choices(NATION_FIELDS[field]["choices"], current)
     return [app_commands.Choice(name=c, value=c) for c in choices]
@@ -554,13 +573,13 @@ async def nation_value_autocomplete(interaction: discord.Interaction, current: s
 
 @tree.command(
     name="gov-laws",
-    description="Request a change to a nation's law or stance (a moderator must approve it)",
+    description="Request a change to a nation's laws, stances, infamy or prestige (needs moderator approval)",
 )
 @app_commands.describe(
     nation="The nation to change",
-    field="The law or stance to change",
-    value="The new value",
-    reason="Why you're requesting this (optional)",
+    field="The law, stance, infamy or prestige to change",
+    value="The new value (for infamy or prestige, the new total)",
+    reason="Why you're requesting this change",
 )
 @app_commands.choices(
     field=[
@@ -574,16 +593,26 @@ async def gov_laws(
     nation: str,
     field: app_commands.Choice[str],
     value: str,
-    reason: Optional[app_commands.Range[str, 1, 500]] = None,
+    reason: app_commands.Range[str, 1, 500],
 ):
     label = NATION_FIELDS[field.value]["label"]
-    new_value = canonical_choice(field.value, value)
-    if new_value is None:
-        allowed = ", ".join(NATION_FIELDS[field.value]["choices"])
-        await interaction.response.send_message(
-            f"'{value}' isn't a valid {label}. Choose one of: {allowed}", ephemeral=True
-        )
-        return
+    if is_number_field(field.value):
+        new_value = parse_total(value)
+        if new_value is None:
+            await interaction.response.send_message(
+                f"Enter the new {label} total as a number, like 45. "
+                "Changes like +5 or -3 aren't supported.",
+                ephemeral=True,
+            )
+            return
+    else:
+        new_value = canonical_choice(field.value, value)
+        if new_value is None:
+            allowed = ", ".join(NATION_FIELDS[field.value]["choices"])
+            await interaction.response.send_message(
+                f"'{value}' isn't a valid {label}. Choose one of: {allowed}", ephemeral=True
+            )
+            return
 
     await submit_nation_change(interaction, nation, field.value, label, new_value, reason)
 
@@ -608,7 +637,7 @@ async def vassal_autocomplete(interaction: discord.Interaction, current: str):
 @app_commands.describe(
     vassal="The vassal nation to change",
     compliance="The new compliance level",
-    reason="Why you're requesting this (optional)",
+    reason="Why you're requesting this change",
 )
 @app_commands.choices(
     compliance=[app_commands.Choice(name=level, value=level) for level in COMPLIANCE_LEVELS]
@@ -618,7 +647,7 @@ async def vassal_actions(
     interaction: discord.Interaction,
     vassal: str,
     compliance: app_commands.Choice[str],
-    reason: Optional[app_commands.Range[str, 1, 500]] = None,
+    reason: app_commands.Range[str, 1, 500],
 ):
     # Catch typos and non-vassals before filing anything, using the nation
     # list autocomplete already loaded (fetching it here could miss Discord's
