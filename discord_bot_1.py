@@ -94,6 +94,32 @@ _nation_cache = {"nations": [], "fetched_at": 0.0}
 # which only applies to nations without an overlord).
 COMPLIANCE_LEVELS = ["Rebellious", "Defiant", "Neutral", "Compliant", "Loyal"]
 
+# Longest new value shown in a change-request reply before it's cut short.
+DISPLAY_VALUE_LIMIT = 300
+
+# Names of artifacts, characters and regions, from the site's
+# /api/names/<data_type> (needs the API key). Cached per data type for
+# NATION_CACHE_SECONDS. "supported" is False when the site doesn't have the
+# endpoint yet (it was added alongside owner-by-name in /api/change-request).
+NAMES_ENDPOINT = f"{POA_BASE_URL}/api/names"
+_names_cache = {}  # data_type -> {"names": [...], "fetched_at": float, "supported": bool}
+
+# Artifact fields /artifact-edit can change, copied from the site's artifact
+# schema (json-data/schemas/artifacts.json).
+ARTIFACT_RARITIES = ["Mundane", "Good", "Great", "Legendary", "Mythical"]
+ARTIFACT_FIELDS = {
+    "name": "Name",
+    "rarity": "Rarity",
+    "equipped": "Equipped",
+    "archived": "Archived",
+    "effect_description": "Effect Description",
+    "owner": "Owner",
+}
+ARTIFACT_YES_NO_FIELDS = {"equipped", "archived"}
+# Owner options besides a character, matching the site's edit form.
+ARTIFACT_OWNER_UNKNOWN = "Unknown"
+ARTIFACT_OWNER_LOST_PREFIX = "Lost in "
+
 # Character titles by tier, loaded from titles.json (built from the PoA sheet)
 TITLES_PATH = os.path.join(os.path.dirname(__file__), "titles.json")
 with open(TITLES_PATH, encoding="utf-8") as _titles_file:
@@ -148,17 +174,67 @@ async def get_nation_names() -> list:
     return [n["name"] for n in await get_nations()]
 
 
-async def submit_nation_change(
+async def get_names(data_type: str, timeout_seconds: float = 2.5):
+    """(names, supported) for artifacts, characters or regions from the
+    site's /api/names endpoint, cached for NATION_CACHE_SECONDS.
+    `supported` is False when the site answered 404, i.e. it doesn't have
+    the endpoint yet, and None when it couldn't be reached at all. On a
+    failed fetch the last known list is returned."""
+    now = time.monotonic()
+    cached = _names_cache.get(data_type)
+    if cached and now - cached["fetched_at"] < NATION_CACHE_SECONDS:
+        return cached["names"], cached["supported"]
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                f"{NAMES_ENDPOINT}/{data_type}", headers=poa_headers()
+            ) as resp:
+                status = resp.status
+                data = await resp.json() if status == 200 else {}
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        if cached:
+            return cached["names"], cached["supported"]
+        return [], None
+    if status == 404:
+        names, supported = [], False
+    elif status == 200:
+        names, supported = [n for n in data.get("names", []) if isinstance(n, str)], True
+    else:
+        if cached:
+            return cached["names"], cached["supported"]
+        return [], None
+    _names_cache[data_type] = {"names": names, "fetched_at": now, "supported": supported}
+    return names, supported
+
+
+async def get_artifact_owner_options() -> list:
+    """Everything an artifact's owner can be set to: character names, then
+    "Unknown" and "Lost in <region>" (the site's edit form offers the same)."""
+    characters, _ = await get_names("characters")
+    regions, _ = await get_names("regions")
+    return (
+        characters
+        + [ARTIFACT_OWNER_UNKNOWN]
+        + [ARTIFACT_OWNER_LOST_PREFIX + r for r in regions]
+    )
+
+
+async def submit_change(
     interaction: discord.Interaction,
-    nation: str,
+    data_type: str,
+    item_name: str,
     field: str,
     label: str,
-    new_value: str,
+    new_value,
     reason: str,
+    display_value: Optional[str] = None,
 ):
-    """File a change request on the site setting `field` of `nation` to
-    `new_value`, on behalf of whoever ran the command, and reply with the
-    result (publicly, apart from a missing API key)."""
+    """File a change request on the site setting `field` of the `data_type`
+    item named `item_name` to `new_value`, on behalf of whoever ran the
+    command, and reply with the result (publicly, apart from a missing API
+    key). `display_value` is how the new value is shown in the reply, if
+    not just the value itself."""
     if not poa_headers():
         await interaction.response.send_message(
             "The bot isn't set up with the site's API key (POA_API_KEY), "
@@ -172,8 +248,8 @@ async def submit_nation_change(
     # The requester is always whoever ran the command.
     payload = {
         "user": str(interaction.user.id),
-        "data_type": "nations",
-        "name": nation,
+        "data_type": data_type,
+        "name": item_name,
         "new_data": {field: new_value},
         "reason": reason,
     }
@@ -192,12 +268,20 @@ async def submit_nation_change(
         await interaction.followup.send(f"Couldn't reach the Path of Ages site: {exc}")
         return
 
-    nation_text = discord.utils.escape_markdown(nation)
+    item_text = discord.utils.escape_markdown(item_name)
+    shown = display_value if display_value is not None else str(new_value)
+    # Show multi-line values (effect descriptions) on one line.
+    shown = " ".join(shown.split())
+    # Keep long values (e.g. an artifact's effect description) from pushing
+    # the reply past Discord's 2000-character message limit.
+    if len(shown) > DISPLAY_VALUE_LIMIT:
+        shown = shown[:DISPLAY_VALUE_LIMIT].rstrip() + "…"
+    shown = discord.utils.escape_markdown(shown)
     if status == 201 and data.get("change_id"):
         message = "\n".join(
             [
-                f"{interaction.user.mention} requested a change to **{nation_text}**: "
-                f"{label} → **{new_value}**",
+                f"{interaction.user.mention} requested a change to **{item_text}**: "
+                f"{label} → **{shown}**",
                 f"Reason: {discord.utils.escape_markdown(reason)}",
                 f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
             ]
@@ -206,7 +290,7 @@ async def submit_nation_change(
         message = "The site rejected the bot's API key, so the request wasn't submitted."
     else:
         error = data.get("error") or f"unexpected response from the site (status {status})"
-        message = f"Change request for **{nation_text}** failed: {discord.utils.escape_markdown(error)}"
+        message = f"Change request for **{item_text}** failed: {discord.utils.escape_markdown(error)}"
 
     await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
 
@@ -614,7 +698,7 @@ async def gov_laws(
             )
             return
 
-    await submit_nation_change(interaction, nation, field.value, label, new_value, reason)
+    await submit_change(interaction, "nations", nation, field.value, label, new_value, reason)
 
 
 async def vassal_autocomplete(interaction: discord.Interaction, current: str):
@@ -667,9 +751,172 @@ async def vassal_actions(
             )
             return
 
-    await submit_nation_change(
-        interaction, vassal, "compliance", "Compliance", compliance.value, reason
+    await submit_change(
+        interaction, "nations", vassal, "compliance", "Compliance", compliance.value, reason
     )
+
+
+def parse_yes_no(value: str):
+    """True for yes/true/y, False for no/false/n (any case), else None."""
+    text = value.strip().lower()
+    if text in ("yes", "y", "true"):
+        return True
+    if text in ("no", "n", "false"):
+        return False
+    return None
+
+
+def canonical_option(options, value: str):
+    """The option equal to `value` ignoring case and surrounding spaces, or None."""
+    wanted = value.strip().lower()
+    return next((o for o in options if o.lower() == wanted), None)
+
+
+class EffectDescriptionModal(discord.ui.Modal):
+    """Pop-up with a multi-line box for an artifact's new effect description."""
+
+    def __init__(self, artifact: str, reason: str, initial: str = ""):
+        super().__init__(title=f"Effect description: {artifact}"[:45])
+        self.artifact = artifact
+        self.reason = reason
+        self.description = discord.ui.TextInput(
+            label="New effect description",
+            style=discord.TextStyle.paragraph,
+            max_length=4000,
+            required=True,
+            default=initial[:4000] or None,
+        )
+        self.add_item(self.description)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await submit_change(
+            interaction,
+            "artifacts",
+            self.artifact,
+            "effect_description",
+            ARTIFACT_FIELDS["effect_description"],
+            self.description.value.strip(),
+            self.reason,
+        )
+
+
+async def artifact_autocomplete(interaction: discord.Interaction, current: str):
+    names, _ = await get_names("artifacts")
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(names, current)]
+
+
+async def artifact_value_autocomplete(interaction: discord.Interaction, current: str):
+    # Suggest values for the field already picked.
+    field = getattr(interaction.namespace, "field", None)
+    if field == "rarity":
+        options = ARTIFACT_RARITIES
+    elif field in ARTIFACT_YES_NO_FIELDS:
+        options = ["Yes", "No"]
+    elif field == "owner":
+        options = await get_artifact_owner_options()
+    else:
+        return []
+    return [app_commands.Choice(name=o[:100], value=o[:100]) for o in match_choices(options, current)]
+
+
+@tree.command(
+    name="artifact-edit",
+    description="Request a change to an artifact (a moderator must approve it)",
+)
+@app_commands.describe(
+    artifact="The artifact to change",
+    field="What to change",
+    reason="Why you're requesting this change",
+    value="The new value (for Effect Description, leave empty to type it in a pop-up)",
+)
+@app_commands.choices(
+    field=[app_commands.Choice(name=label, value=key) for key, label in ARTIFACT_FIELDS.items()]
+)
+@app_commands.autocomplete(artifact=artifact_autocomplete, value=artifact_value_autocomplete)
+async def artifact_edit(
+    interaction: discord.Interaction,
+    artifact: str,
+    field: app_commands.Choice[str],
+    reason: app_commands.Range[str, 1, 500],
+    value: Optional[str] = None,
+):
+    key = field.value
+    label = ARTIFACT_FIELDS[key]
+
+    async def tell_user(text: str):
+        await interaction.response.send_message(text, ephemeral=True)
+
+    if not poa_headers():
+        await tell_user(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests."
+        )
+        return
+
+    # Catch typos using the artifact list autocomplete already loaded (a
+    # fresh fetch here could miss Discord's 3-second deadline). Without a
+    # list, leave the check to the site.
+    cached = _names_cache.get("artifacts")
+    if cached and cached["supported"] and cached["names"] and artifact not in cached["names"]:
+        await tell_user(f"No artifact named '{artifact}' was found on the site.")
+        return
+
+    if key == "effect_description":
+        # A pop-up gives room for long, multi-line text. Its own submit
+        # files the request.
+        await interaction.response.send_modal(EffectDescriptionModal(artifact, reason, value or ""))
+        return
+
+    if value is None or not value.strip():
+        await tell_user(f"Enter the new {label} in `value`.")
+        return
+
+    display = None
+    if key == "rarity":
+        new_value = canonical_option(ARTIFACT_RARITIES, value)
+        if new_value is None:
+            await tell_user(f"'{value}' isn't a valid Rarity. Choose one of: {', '.join(ARTIFACT_RARITIES)}")
+            return
+    elif key in ARTIFACT_YES_NO_FIELDS:
+        new_value = parse_yes_no(value)
+        if new_value is None:
+            await tell_user(f"{label} must be Yes or No.")
+            return
+        display = "Yes" if new_value else "No"
+    elif key == "name":
+        new_value = value.strip()
+    else:  # owner
+        # Owner needs the site to translate a character's name into its id;
+        # older versions of the site would store the name itself and break
+        # the link. Check for that support (the site added /api/names with
+        # it) and for a valid owner, fetching both lists at once to stay
+        # inside Discord's 3-second deadline.
+        (characters, supported), (regions, _) = await asyncio.gather(
+            get_names("characters", 2.0), get_names("regions", 2.0)
+        )
+        if supported is False:
+            await tell_user(
+                "Owner changes need an update to the Path of Ages site that isn't live yet, "
+                "so nothing was sent."
+            )
+            return
+        if supported is None:
+            await tell_user("Couldn't reach the Path of Ages site to check the owner. Try again.")
+            return
+        options = (
+            characters
+            + [ARTIFACT_OWNER_UNKNOWN]
+            + [ARTIFACT_OWNER_LOST_PREFIX + r for r in regions]
+        )
+        new_value = canonical_option(options, value)
+        if new_value is None:
+            await tell_user(
+                f"No character named '{value}' was found. Owner can be a character, "
+                f"'{ARTIFACT_OWNER_UNKNOWN}', or 'Lost in' followed by a region."
+            )
+            return
+
+    await submit_change(interaction, "artifacts", artifact, key, label, new_value, reason, display)
 
 
 @tree.command(name="title", description="Roll a random character title of a given tier")
