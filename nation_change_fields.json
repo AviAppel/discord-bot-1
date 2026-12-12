@@ -1,0 +1,233 @@
+{
+  "government_type": {
+    "label": "Government Type",
+    "choices": [
+      "Fallen Monarchy",
+      "Fanatical Theocracy",
+      "Ruthless Meritocracy",
+      "Disjointed Anarchists",
+      "Chaotic Throng",
+      "Misfit Band",
+      "Noble Monarchy",
+      "Virtuous Theocracy",
+      "Righteous Meritocracy",
+      "United Peoples",
+      "Mighty Warband",
+      "Respected Pilgrims",
+      "Archivist State",
+      "Artificer State",
+      "Iron-Fisted Dictatorship",
+      "Imperial Council",
+      "Sacred Vicar",
+      "Great Khanate",
+      "World Warden"
+    ]
+  },
+  "succession_type": {
+    "label": "Succession Type",
+    "choices": [
+      "Strength",
+      "Inherited",
+      "Elected"
+    ]
+  },
+  "stability": {
+    "label": "Stability",
+    "choices": [
+      "Fragile",
+      "Unsettled",
+      "Balanced",
+      "Stable",
+      "United"
+    ]
+  },
+  "conscription_type": {
+    "label": "Conscription Type",
+    "choices": [
+      "Low",
+      "Moderate",
+      "High",
+      "Very High",
+      "Total",
+      "Rebellion"
+    ]
+  },
+  "military_funding": {
+    "label": "Military Funding",
+    "choices": [
+      "Minimal",
+      "Substandard",
+      "Standard",
+      "Notable",
+      "Substantial",
+      "Extreme"
+    ]
+  },
+  "mercenary_law": {
+    "label": "Mercenary Law",
+    "choices": [
+      "No Mercenaries",
+      "Some Mercenaries",
+      "Mercenary Presence",
+      "Mercenary Reliance",
+      "Mercenary Military"
+    ]
+  },
+  "land_doctrine": {
+    "label": "Land Doctrine",
+    "choices": [
+      "Standard",
+      "Ambush",
+      "Horde",
+      "Militia",
+      "Safeguard",
+      "Shock",
+      "Volley"
+    ]
+  },
+  "naval_doctrine": {
+    "label": "Naval Doctrine",
+    "choices": [
+      "Standard",
+      "Fleet",
+      "Skirmish",
+      "Transport"
+    ]
+  },
+  "centralization_law": {
+    "label": "Centralization Law",
+    "choices": [
+      "Autonomous",
+      "Decentralized",
+      "Standard",
+      "Focused",
+      "Absolute"
+    ]
+  },
+  "citizenship_stance": {
+    "label": "Citizenship Stance",
+    "choices": [
+      "Free",
+      "Open",
+      "Restricted",
+      "Closed"
+    ]
+  },
+  "foreign_acceptance": {
+    "label": "Foreign Acceptance",
+    "choices": [
+      "Oppression",
+      "Integration",
+      "Acceptance",
+      "Harmony"
+    ]
+  },
+  "subject_stance": {
+    "label": "Subject Stance",
+    "choices": [
+      "Suppression",
+      "Balanced",
+      "Benevolence"
+    ]
+  },
+  "diplomatic_stance": {
+    "label": "Diplomatic Stance",
+    "choices": [
+      "Belligerent",
+      "Cooperative",
+      "Expansionist",
+      "Extermination",
+      "Isolated"
+    ]
+  },
+  "scientific_stance": {
+    "label": "Scientific Stance",
+    "choices": [
+      "Puritanical",
+      "Conservative",
+      "Pragmatic",
+      "Progressive",
+      "Radical",
+      "Revolutionary"
+    ]
+  },
+  "economy_type": {
+    "label": "Economy Type",
+    "choices": [
+      "None",
+      "Millet",
+      "Raiding",
+      "Serfdom",
+      "Mercantilism",
+      "Guilds"
+    ]
+  },
+  "expansion_stance": {
+    "label": "Expansion Control Stance",
+    "choices": [
+      "Limitless",
+      "Free",
+      "Restricted",
+      "Controlled"
+    ]
+  },
+  "consumption_stance": {
+    "label": "Consumption Stance",
+    "choices": [
+      "Indulgence",
+      "Comfort",
+      "Standard",
+      "Rationing"
+    ]
+  },
+  "slavery_stance": {
+    "label": "Slavery Stance",
+    "choices": [
+      "None",
+      "Outlawed",
+      "Servitude",
+      "Punishment",
+      "Labor"
+    ]
+  },
+  "tax_stance": {
+    "label": "Tax Stance",
+    "choices": [
+      "Subsidized",
+      "No Taxes",
+      "Low",
+      "Moderate",
+      "High",
+      "Oppressive"
+    ]
+  },
+  "magic_stance": {
+    "label": "Magic Stance",
+    "choices": [
+      "Bureaucracy",
+      "Ceremonial",
+      "Creation",
+      "Destruction",
+      "Manifest",
+      "Persecution"
+    ]
+  },
+  "nomad_camp_type": {
+    "label": "Nomad Camp Type",
+    "choices": [
+      "Standard",
+      "Canvass",
+      "Caravan",
+      "Encampment",
+      "Hearth"
+    ]
+  },
+  "prosperity_role": {
+    "label": "Dark Ages Stance",
+    "choices": [
+      "None",
+      "Savior",
+      "Ravager"
+    ]
+  }
+}
