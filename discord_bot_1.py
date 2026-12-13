@@ -75,6 +75,7 @@ LOG_CHANNEL_SUFFIX = "log"
 POA_BASE_URL = "https://pathofages.com"
 HELLO_ENDPOINT = f"{POA_BASE_URL}/api/hello"
 CHANGE_REQUEST_ENDPOINT = f"{POA_BASE_URL}/api/change-request"
+CREATE_REQUEST_ENDPOINT = f"{POA_BASE_URL}/api/create-request"
 NATION_LIST_ENDPOINT = f"{POA_BASE_URL}/api/hex-map/nation-list"
 POA_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
@@ -93,6 +94,43 @@ _nation_cache = {"nations": [], "fetched_at": 0.0}
 # Compliance levels a vassal can be set to (the site's schema also has "None",
 # which only applies to nations without an overlord).
 COMPLIANCE_LEVELS = ["Rebellious", "Defiant", "Neutral", "Compliant", "Loyal"]
+
+# Longest new value shown in a change-request reply before it's cut short.
+DISPLAY_VALUE_LIMIT = 300
+
+# Names of artifacts, characters and regions, from the site's
+# /api/names/<data_type> (needs the API key). Cached per data type for
+# NATION_CACHE_SECONDS. "supported" is False when the site doesn't have the
+# endpoint yet (it was added alongside owner-by-name in /api/change-request).
+NAMES_ENDPOINT = f"{POA_BASE_URL}/api/names"
+_names_cache = {}  # data_type -> {"names": [...], "fetched_at": float, "supported": bool}
+
+# /trade endpoints on the site (paths under POA_BASE_URL), and how long its
+# offer and per-user lists are reused for autocomplete.
+TRADE_RESOURCES_PATH = "/api/trade-resources"
+MARKET_OFFERS_PATH = "/api/market-offers"
+TRADE_USER_PATH = "/api/trade-routes/for-user"
+TRADE_ROUTES_PATH = "/api/trade-routes"
+MARKET_TRADE_ENDPOINT = f"{POA_BASE_URL}/api/market-trade"
+TRADE_PROPOSE_ENDPOINT = f"{POA_BASE_URL}{TRADE_ROUTES_PATH}/propose"
+TRADE_LIST_CACHE_SECONDS = 60
+_site_cache = {}  # path -> {"status", "data", "fetched_at"}
+
+# Artifact fields /artifact-edit can change, copied from the site's artifact
+# schema (json-data/schemas/artifacts.json).
+ARTIFACT_RARITIES = ["Mundane", "Good", "Great", "Legendary", "Mythical"]
+ARTIFACT_FIELDS = {
+    "name": "Name",
+    "rarity": "Rarity",
+    "equipped": "Equipped",
+    "archived": "Archived",
+    "effect_description": "Effect Description",
+    "owner": "Owner",
+}
+ARTIFACT_YES_NO_FIELDS = {"equipped", "archived"}
+# Owner options besides a character, matching the site's edit form.
+ARTIFACT_OWNER_UNKNOWN = "Unknown"
+ARTIFACT_OWNER_LOST_PREFIX = "Lost in "
 
 # Character titles by tier, loaded from titles.json (built from the PoA sheet)
 TITLES_PATH = os.path.join(os.path.dirname(__file__), "titles.json")
@@ -148,41 +186,70 @@ async def get_nation_names() -> list:
     return [n["name"] for n in await get_nations()]
 
 
-async def submit_nation_change(
-    interaction: discord.Interaction,
-    nation: str,
-    field: str,
-    label: str,
-    new_value: str,
-    reason: str,
-):
-    """File a change request on the site setting `field` of `nation` to
-    `new_value`, on behalf of whoever ran the command, and reply with the
-    result (publicly, apart from a missing API key)."""
+async def get_names(data_type: str, timeout_seconds: float = 2.5):
+    """(names, supported) for artifacts, characters or regions from the
+    site's /api/names endpoint, cached for NATION_CACHE_SECONDS.
+    `supported` is False when the site answered 404, i.e. it doesn't have
+    the endpoint yet, and None when it couldn't be reached at all. On a
+    failed fetch the last known list is returned."""
+    now = time.monotonic()
+    cached = _names_cache.get(data_type)
+    if cached and now - cached["fetched_at"] < NATION_CACHE_SECONDS:
+        return cached["names"], cached["supported"]
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                f"{NAMES_ENDPOINT}/{data_type}", headers=poa_headers()
+            ) as resp:
+                status = resp.status
+                data = await resp.json() if status == 200 else {}
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        if cached:
+            return cached["names"], cached["supported"]
+        return [], None
+    if status == 404:
+        names, supported = [], False
+    elif status == 200:
+        names, supported = [n for n in data.get("names", []) if isinstance(n, str)], True
+    else:
+        if cached:
+            return cached["names"], cached["supported"]
+        return [], None
+    _names_cache[data_type] = {"names": names, "fetched_at": now, "supported": supported}
+    return names, supported
+
+
+async def get_artifact_owner_options() -> list:
+    """Everything an artifact's owner can be set to: character names, then
+    "Unknown" and "Lost in <region>" (the site's edit form offers the same)."""
+    characters, _ = await get_names("characters")
+    regions, _ = await get_names("regions")
+    return (
+        characters
+        + [ARTIFACT_OWNER_UNKNOWN]
+        + [ARTIFACT_OWNER_LOST_PREFIX + r for r in regions]
+    )
+
+
+async def post_request(interaction: discord.Interaction, endpoint: str, payload: dict):
+    """Send a request to one of the site's API endpoints on behalf of whoever
+    ran the command. Replies with an error (publicly, apart from a missing
+    API key) and returns None if it couldn't be sent; otherwise returns
+    (status, data) with the interaction deferred, for the caller to reply."""
     if not poa_headers():
         await interaction.response.send_message(
             "The bot isn't set up with the site's API key (POA_API_KEY), "
             "so it can't submit change requests.",
             ephemeral=True,
         )
-        return
+        return None
 
     await interaction.response.defer()
 
-    # The requester is always whoever ran the command.
-    payload = {
-        "user": str(interaction.user.id),
-        "data_type": "nations",
-        "name": nation,
-        "new_data": {field: new_value},
-        "reason": reason,
-    }
-
     try:
         async with aiohttp.ClientSession(timeout=POA_TIMEOUT) as session:
-            async with session.post(
-                CHANGE_REQUEST_ENDPOINT, json=payload, headers=poa_headers()
-            ) as resp:
+            async with session.post(endpoint, json=payload, headers=poa_headers()) as resp:
                 status = resp.status
                 try:
                     data = await resp.json()
@@ -190,23 +257,104 @@ async def submit_nation_change(
                     data = {}
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
         await interaction.followup.send(f"Couldn't reach the Path of Ages site: {exc}")
-        return
+        return None
+    return status, data
 
-    nation_text = discord.utils.escape_markdown(nation)
+
+def short_display(text: str) -> str:
+    """`text` on one line, cut to DISPLAY_VALUE_LIMIT characters, with
+    markdown escaped, so long values (e.g. an artifact's effect
+    description) can't push a reply past Discord's 2000-character limit."""
+    shown = " ".join(str(text).split())
+    if len(shown) > DISPLAY_VALUE_LIMIT:
+        shown = shown[:DISPLAY_VALUE_LIMIT].rstrip() + "…"
+    return discord.utils.escape_markdown(shown)
+
+
+def request_failed_message(status: int, data: dict, what: str) -> str:
+    if status == 401:
+        return "The site rejected the bot's API key, so the request wasn't submitted."
+    error = data.get("error") or f"unexpected response from the site (status {status})"
+    return f"{what} failed: {discord.utils.escape_markdown(error)}"
+
+
+async def submit_change(
+    interaction: discord.Interaction,
+    data_type: str,
+    item_name: str,
+    field: str,
+    label: str,
+    new_value,
+    reason: str,
+    display_value: Optional[str] = None,
+):
+    """File a change request on the site setting `field` of the `data_type`
+    item named `item_name` to `new_value`, on behalf of whoever ran the
+    command, and reply with the result. `display_value` is how the new
+    value is shown in the reply, if not just the value itself."""
+    # The requester is always whoever ran the command.
+    payload = {
+        "user": str(interaction.user.id),
+        "data_type": data_type,
+        "name": item_name,
+        "new_data": {field: new_value},
+        "reason": reason,
+    }
+    result = await post_request(interaction, CHANGE_REQUEST_ENDPOINT, payload)
+    if result is None:
+        return
+    status, data = result
+
+    item_text = discord.utils.escape_markdown(item_name)
+    shown = short_display(display_value if display_value is not None else new_value)
     if status == 201 and data.get("change_id"):
         message = "\n".join(
             [
-                f"{interaction.user.mention} requested a change to **{nation_text}**: "
-                f"{label} → **{new_value}**",
+                f"{interaction.user.mention} requested a change to **{item_text}**: "
+                f"{label} → **{shown}**",
                 f"Reason: {discord.utils.escape_markdown(reason)}",
                 f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
             ]
         )
-    elif status == 401:
-        message = "The site rejected the bot's API key, so the request wasn't submitted."
     else:
-        error = data.get("error") or f"unexpected response from the site (status {status})"
-        message = f"Change request for **{nation_text}** failed: {discord.utils.escape_markdown(error)}"
+        message = request_failed_message(status, data, f"Change request for **{item_text}**")
+
+    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def submit_create(
+    interaction: discord.Interaction,
+    data_type: str,
+    new_data: dict,
+    reason: str,
+    summary: str,
+):
+    """File a request on the site to create a new `data_type` item from
+    `new_data`, on behalf of whoever ran the command, and reply with the
+    result. `summary` describes the new item in the reply (markdown already
+    escaped)."""
+    payload = {
+        "user": str(interaction.user.id),
+        "data_type": data_type,
+        "new_data": new_data,
+        "reason": reason,
+    }
+    result = await post_request(interaction, CREATE_REQUEST_ENDPOINT, payload)
+    if result is None:
+        return
+    status, data = result
+
+    name_text = discord.utils.escape_markdown(new_data.get("name", ""))
+    if status == 201 and data.get("change_id"):
+        message = "\n".join(
+            [
+                f"{interaction.user.mention} requested a new {summary}",
+                f"Reason: {discord.utils.escape_markdown(reason)}",
+                f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
+            ]
+        )
+    else:
+        message = request_failed_message(status, data, f"Request to create **{name_text}**")
 
     await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
 
@@ -614,7 +762,7 @@ async def gov_laws(
             )
             return
 
-    await submit_nation_change(interaction, nation, field.value, label, new_value, reason)
+    await submit_change(interaction, "nations", nation, field.value, label, new_value, reason)
 
 
 async def vassal_autocomplete(interaction: discord.Interaction, current: str):
@@ -667,10 +815,758 @@ async def vassal_actions(
             )
             return
 
-    await submit_nation_change(
-        interaction, vassal, "compliance", "Compliance", compliance.value, reason
+    await submit_change(
+        interaction, "nations", vassal, "compliance", "Compliance", compliance.value, reason
     )
 
+
+def parse_yes_no(value: str):
+    """True for yes/true/y, False for no/false/n (any case), else None."""
+    text = value.strip().lower()
+    if text in ("yes", "y", "true"):
+        return True
+    if text in ("no", "n", "false"):
+        return False
+    return None
+
+
+def canonical_option(options, value: str):
+    """The option equal to `value` ignoring case and surrounding spaces, or None."""
+    wanted = value.strip().lower()
+    return next((o for o in options if o.lower() == wanted), None)
+
+
+class EffectDescriptionModal(discord.ui.Modal):
+    """Pop-up with a multi-line box for an artifact's new effect description."""
+
+    def __init__(self, artifact: str, reason: str, initial: str = ""):
+        super().__init__(title=f"Effect description: {artifact}"[:45])
+        self.artifact = artifact
+        self.reason = reason
+        self.description = discord.ui.TextInput(
+            label="New effect description",
+            style=discord.TextStyle.paragraph,
+            max_length=4000,
+            required=True,
+            default=initial[:4000] or None,
+        )
+        self.add_item(self.description)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await submit_change(
+            interaction,
+            "artifacts",
+            self.artifact,
+            "effect_description",
+            ARTIFACT_FIELDS["effect_description"],
+            self.description.value.strip(),
+            self.reason,
+        )
+
+
+async def artifact_autocomplete(interaction: discord.Interaction, current: str):
+    names, _ = await get_names("artifacts")
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(names, current)]
+
+
+async def artifact_value_autocomplete(interaction: discord.Interaction, current: str):
+    # Suggest values for the field already picked.
+    field = getattr(interaction.namespace, "field", None)
+    if field == "rarity":
+        options = ARTIFACT_RARITIES
+    elif field in ARTIFACT_YES_NO_FIELDS:
+        options = ["Yes", "No"]
+    elif field == "owner":
+        options = await get_artifact_owner_options()
+    else:
+        return []
+    return [app_commands.Choice(name=o[:100], value=o[:100]) for o in match_choices(options, current)]
+
+
+@tree.command(
+    name="artifact-edit",
+    description="Request a change to an artifact (a moderator must approve it)",
+)
+@app_commands.describe(
+    artifact="The artifact to change",
+    field="What to change",
+    reason="Why you're requesting this change",
+    value="The new value (for Effect Description, leave empty to type it in a pop-up)",
+)
+@app_commands.choices(
+    field=[app_commands.Choice(name=label, value=key) for key, label in ARTIFACT_FIELDS.items()]
+)
+@app_commands.autocomplete(artifact=artifact_autocomplete, value=artifact_value_autocomplete)
+async def artifact_edit(
+    interaction: discord.Interaction,
+    artifact: str,
+    field: app_commands.Choice[str],
+    reason: app_commands.Range[str, 1, 500],
+    value: Optional[str] = None,
+):
+    key = field.value
+    label = ARTIFACT_FIELDS[key]
+
+    async def tell_user(text: str):
+        await interaction.response.send_message(text, ephemeral=True)
+
+    if not poa_headers():
+        await tell_user(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests."
+        )
+        return
+
+    # Catch typos using the artifact list autocomplete already loaded (a
+    # fresh fetch here could miss Discord's 3-second deadline). Without a
+    # list, leave the check to the site.
+    cached = _names_cache.get("artifacts")
+    if cached and cached["supported"] and cached["names"] and artifact not in cached["names"]:
+        await tell_user(f"No artifact named '{artifact}' was found on the site.")
+        return
+
+    if key == "effect_description":
+        # A pop-up gives room for long, multi-line text. Its own submit
+        # files the request.
+        await interaction.response.send_modal(EffectDescriptionModal(artifact, reason, value or ""))
+        return
+
+    if value is None or not value.strip():
+        await tell_user(f"Enter the new {label} in `value`.")
+        return
+
+    display = None
+    if key == "rarity":
+        new_value = canonical_option(ARTIFACT_RARITIES, value)
+        if new_value is None:
+            await tell_user(f"'{value}' isn't a valid Rarity. Choose one of: {', '.join(ARTIFACT_RARITIES)}")
+            return
+    elif key in ARTIFACT_YES_NO_FIELDS:
+        new_value = parse_yes_no(value)
+        if new_value is None:
+            await tell_user(f"{label} must be Yes or No.")
+            return
+        display = "Yes" if new_value else "No"
+    elif key == "name":
+        new_value = value.strip()
+    else:  # owner
+        # Owner needs the site to translate a character's name into its id;
+        # older versions of the site would store the name itself and break
+        # the link. Check for that support (the site added /api/names with
+        # it) and for a valid owner, fetching both lists at once to stay
+        # inside Discord's 3-second deadline.
+        (characters, supported), (regions, _) = await asyncio.gather(
+            get_names("characters", 2.0), get_names("regions", 2.0)
+        )
+        if supported is False:
+            await tell_user(
+                "Owner changes need an update to the Path of Ages site that isn't live yet, "
+                "so nothing was sent."
+            )
+            return
+        if supported is None:
+            await tell_user("Couldn't reach the Path of Ages site to check the owner. Try again.")
+            return
+        options = (
+            characters
+            + [ARTIFACT_OWNER_UNKNOWN]
+            + [ARTIFACT_OWNER_LOST_PREFIX + r for r in regions]
+        )
+        new_value = canonical_option(options, value)
+        if new_value is None:
+            await tell_user(
+                f"No character named '{value}' was found. Owner can be a character, "
+                f"'{ARTIFACT_OWNER_UNKNOWN}', or 'Lost in' followed by a region."
+            )
+            return
+
+    await submit_change(interaction, "artifacts", artifact, key, label, new_value, reason, display)
+
+
+class NewArtifactModal(discord.ui.Modal):
+    """Pop-up for a new artifact's effect description, which the site
+    requires. Submitting it files the creation request."""
+
+    def __init__(self, new_data: dict, reason: str):
+        super().__init__(title=f"New artifact: {new_data['name']}"[:45])
+        self.new_data = new_data
+        self.reason = reason
+        self.description = discord.ui.TextInput(
+            label="Effect description",
+            style=discord.TextStyle.paragraph,
+            max_length=4000,
+            required=True,
+        )
+        self.add_item(self.description)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        new_data = dict(self.new_data, effect_description=self.description.value.strip())
+        parts = [f"artifact **{discord.utils.escape_markdown(new_data['name'])}** ({new_data['rarity']})"]
+        if new_data.get("owner"):
+            parts.append(f"owner {discord.utils.escape_markdown(new_data['owner'])}")
+        if new_data.get("creator"):
+            parts.append(f"creator {discord.utils.escape_markdown(new_data['creator'])}")
+        summary = ", ".join(parts) + f": {short_display(new_data['effect_description'])}"
+        await submit_create(interaction, "artifacts", new_data, self.reason, summary)
+
+
+async def owner_autocomplete(interaction: discord.Interaction, current: str):
+    options = await get_artifact_owner_options()
+    return [app_commands.Choice(name=o[:100], value=o[:100]) for o in match_choices(options, current)]
+
+
+async def character_autocomplete(interaction: discord.Interaction, current: str):
+    names, _ = await get_names("characters")
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(names, current)]
+
+
+@tree.command(
+    name="artifact-new",
+    description="Request a new artifact (a moderator must approve it)",
+)
+@app_commands.describe(
+    name="The new artifact's name (must not already exist)",
+    rarity="The new artifact's rarity",
+    reason="Why you're requesting this artifact",
+    owner="Who owns it: a character, Unknown, or Lost in a region (optional)",
+    creator="The character who created it (optional; can't be changed later)",
+)
+@app_commands.choices(
+    rarity=[app_commands.Choice(name=r, value=r) for r in ARTIFACT_RARITIES]
+)
+@app_commands.autocomplete(owner=owner_autocomplete, creator=character_autocomplete)
+async def artifact_new(
+    interaction: discord.Interaction,
+    name: app_commands.Range[str, 1, 100],
+    rarity: app_commands.Choice[str],
+    reason: app_commands.Range[str, 1, 500],
+    owner: Optional[str] = None,
+    creator: Optional[str] = None,
+):
+    async def tell_user(text: str):
+        await interaction.response.send_message(text, ephemeral=True)
+
+    if not poa_headers():
+        await tell_user(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests."
+        )
+        return
+
+    name = name.strip()
+    if not name:
+        await tell_user("The artifact needs a name.")
+        return
+
+    # Creating needs the site's /api/create-request, which was added along
+    # with /api/names, so the name lists double as the check for it. Fetch
+    # them together to stay inside Discord's 3-second deadline.
+    (artifacts, supported), (characters, _), (regions, _) = await asyncio.gather(
+        get_names("artifacts", 2.0), get_names("characters", 2.0), get_names("regions", 2.0)
+    )
+    if supported is False:
+        await tell_user(
+            "Creating artifacts needs an update to the Path of Ages site that isn't live yet, "
+            "so nothing was sent."
+        )
+        return
+    if supported is None:
+        await tell_user("Couldn't reach the Path of Ages site. Try again.")
+        return
+    if name in artifacts:
+        await tell_user(f"An artifact named '{name}' already exists. Choose a different name.")
+        return
+
+    new_data = {"name": name, "rarity": rarity.value}
+    if owner:
+        owner_options = (
+            characters
+            + [ARTIFACT_OWNER_UNKNOWN]
+            + [ARTIFACT_OWNER_LOST_PREFIX + r for r in regions]
+        )
+        owner_value = canonical_option(owner_options, owner)
+        if owner_value is None:
+            await tell_user(
+                f"No character named '{owner}' was found. Owner can be a character, "
+                f"'{ARTIFACT_OWNER_UNKNOWN}', or 'Lost in' followed by a region."
+            )
+            return
+        new_data["owner"] = owner_value
+    if creator:
+        creator_value = canonical_option(characters, creator)
+        if creator_value is None:
+            await tell_user(f"No character named '{creator}' was found.")
+            return
+        new_data["creator"] = creator_value
+
+    # The effect description is required and often long, so it's typed in a
+    # pop-up; submitting the pop-up files the request.
+    await interaction.response.send_modal(NewArtifactModal(new_data, reason))
+
+
+# ---------------------------------------------------------------------------
+# /trade: market offers (simple) and trade routes (complex, accept, reject)
+# ---------------------------------------------------------------------------
+
+def trade_resource_options(resources: list) -> list:
+    return [r["name"] for r in resources]
+
+
+async def get_trade_resources(timeout_seconds: float = 2.5):
+    """([{"key", "name"}], supported) of what trade routes can carry."""
+    status, data = await site_get(TRADE_RESOURCES_PATH, TRADE_LIST_CACHE_SECONDS * 10, timeout_seconds)
+    return _site_list(status, data, "resources")
+
+
+async def get_market_offers(timeout_seconds: float = 2.5):
+    """([offer], supported) of open market offers."""
+    status, data = await site_get(MARKET_OFFERS_PATH, TRADE_LIST_CACHE_SECONDS, timeout_seconds)
+    return _site_list(status, data, "offers")
+
+
+async def get_trade_user(user_id: int, timeout_seconds: float = 2.5):
+    """({"nations": [...], "pending": [...]} or None, supported) for a
+    Discord user: the nations they rule and routes awaiting their answer.
+    None when the site has no player for them."""
+    status, data = await site_get(f"{TRADE_USER_PATH}/{user_id}", TRADE_LIST_CACHE_SECONDS, timeout_seconds)
+    if status == 200:
+        return data, True
+    if status == 404 and data.get("error"):
+        return None, True  # the site has no account for this user
+    return None, (False if status == 404 else None)
+
+
+def forget_trade_user(user_id: int):
+    _site_cache.pop(f"{TRADE_USER_PATH}/{user_id}", None)
+    _site_cache.pop(MARKET_OFFERS_PATH, None)
+
+
+def _site_list(status, data, key):
+    if status == 200:
+        return [x for x in data.get(key, []) if isinstance(x, dict)], True
+    return [], (False if status == 404 else None)
+
+
+async def site_get(path: str, cache_seconds: float, timeout_seconds: float = 2.5):
+    """(status, data) of GET POA_BASE_URL + path with the API key, cached
+    for cache_seconds. status is None when the site couldn't be reached
+    (the last good answer is used instead, if any). A 404 without a JSON
+    error means the site doesn't have the endpoint yet."""
+    now = time.monotonic()
+    cached = _site_cache.get(path)
+    if cached and now - cached["fetched_at"] < cache_seconds:
+        return cached["status"], cached["data"]
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{POA_BASE_URL}{path}", headers=poa_headers()) as resp:
+                status = resp.status
+                try:
+                    data = await resp.json()
+                except (aiohttp.ContentTypeError, ValueError):
+                    data = {}
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        if cached:
+            return cached["status"], cached["data"]
+        return None, {}
+    if not isinstance(data, dict):
+        data = {}
+    if status in (200, 404):
+        _site_cache[path] = {"status": status, "data": data, "fetched_at": now}
+    return status, data
+
+
+def site_not_updated(status, data) -> bool:
+    """True for a 404 from Flask itself (no JSON error), i.e. the site
+    doesn't have the endpoint yet."""
+    return status == 404 and not data.get("error")
+
+
+TRADE_NEEDS_SITE_UPDATE = (
+    "Trading from Discord needs an update to the Path of Ages site that isn't live yet, "
+    "so nothing was sent."
+)
+SITE_UNREACHABLE = "Couldn't reach the Path of Ages site. Try again."
+NO_SITE_ACCOUNT = (
+    "You don't have a Path of Ages account yet. Log in to the site with Discord first."
+)
+
+
+def resource_list_text(entries: list, names: dict) -> str:
+    if not entries:
+        return "nothing"
+    return ", ".join(
+        f"{names.get(e.get('resource'), e.get('resource'))} {e.get('quantity')}" for e in entries
+    )
+
+
+def parse_resource_list(text: Optional[str], resources: list):
+    """Parse "iron 2, medicinal herbs 1" (or "2 iron") into
+    [{"resource": key, "quantity": n}]. Returns (entries, error)."""
+    if not text or not text.strip():
+        return [], None
+    by_name = {}
+    for r in resources:
+        by_name[r["name"].lower()] = r["key"]
+        by_name[r["key"].lower()] = r["key"]
+        by_name[r["key"].lower().replace("_", " ")] = r["key"]
+    entries, seen = [], set()
+    for part in text.split(","):
+        part = " ".join(part.split())
+        if not part:
+            continue
+        match = re.fullmatch(r"(.+?)\s+(\d+)", part) or re.fullmatch(r"(\d+)\s+(.+)", part)
+        if not match:
+            return None, f"'{part}' needs a resource and an amount, like 'iron 2'."
+        first, second = match.groups()
+        name, amount = (first, second) if second.isdigit() else (second, first)
+        key = by_name.get(name.lower())
+        if key is None:
+            return None, f"'{name}' isn't a resource that can be traded."
+        quantity = int(amount)
+        if quantity < 1:
+            return None, f"The amount of {name} must be at least 1."
+        if key in seen:
+            return None, f"{name} is listed twice."
+        seen.add(key)
+        entries.append({"resource": key, "quantity": quantity})
+    return entries, None
+
+
+async def resource_list_autocomplete(interaction: discord.Interaction, current: str):
+    """Completes the resource name of the last entry in "iron 2, fo"."""
+    resources, _ = await get_trade_resources()
+    head, _, last = current.rpartition(",")
+    prefix = f"{head}, " if head else ""
+    last = last.strip()
+    if re.search(r"\d", last):
+        options = [current] if current else []
+    else:
+        options = [prefix + name for name in match_choices(trade_resource_options(resources), last)]
+    return [app_commands.Choice(name=o[:100], value=o[:100]) for o in options if o]
+
+
+TRADE_TYPE_VERBS = {"Sell": "sells", "Buy": "buys", "Need to Buy": "needs to buy"}
+
+
+def offer_label(offer: dict) -> str:
+    verb = TRADE_TYPE_VERBS.get(offer.get("trade_type"), str(offer.get("trade_type", "")).lower())
+    return (
+        f"{offer.get('nation')} {verb} {offer.get('resource_name')} at "
+        f"{offer.get('price')} each ({offer.get('quantity')} left)"
+    )
+
+
+def offer_value(offer: dict) -> str:
+    return json.dumps(
+        [offer.get("nation"), offer.get("resource"), offer.get("trade_type"), offer.get("price")],
+        separators=(",", ":"),
+    )
+
+
+async def market_offer_autocomplete(interaction: discord.Interaction, current: str):
+    offers, _ = await get_market_offers()
+    labels = {offer_label(o): o for o in offers}
+    choices = []
+    for label in match_choices(list(labels), current):
+        value = offer_value(labels[label])
+        if len(value) <= 100:
+            choices.append(app_commands.Choice(name=label[:100], value=value))
+    return choices
+
+
+def route_label(route: dict, names: dict) -> str:
+    turns = f"{route['duration_ticks']} turns" if route.get("duration_ticks") else "until cancelled"
+    return (
+        f"From {route.get('proposer')}: they send {resource_list_text(route.get('proposer_sends'), names)}; "
+        f"{route.get('partner')} sends {resource_list_text(route.get('partner_sends'), names)} ({turns})"
+    )
+
+
+async def ruled_nation_autocomplete(interaction: discord.Interaction, current: str):
+    user, _ = await get_trade_user(interaction.user.id)
+    nations = (user or {}).get("nations", [])
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(nations, current)]
+
+
+async def partner_nation_autocomplete(interaction: discord.Interaction, current: str):
+    names = await get_nation_names()
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(names, current)]
+
+
+async def pending_route_autocomplete(interaction: discord.Interaction, current: str):
+    (user, _), (resources, _) = await asyncio.gather(
+        get_trade_user(interaction.user.id), get_trade_resources()
+    )
+    names = {r["key"]: r["name"] for r in resources}
+    routes = {route_label(r, names): r for r in (user or {}).get("pending", [])}
+    return [
+        app_commands.Choice(name=label[:100], value=routes[label]["id"])
+        for label in match_choices(list(routes), current)
+    ]
+
+
+trade_group = app_commands.Group(name="trade", description="Trade with other nations")
+
+
+@trade_group.command(
+    name="simple",
+    description="Fill a nation's market offer (a moderator must approve it)",
+)
+@app_commands.describe(
+    offer="The market offer to fill",
+    quantity="How many to buy or sell",
+    reason="Why you're making this trade",
+)
+@app_commands.autocomplete(offer=market_offer_autocomplete)
+async def trade_simple(
+    interaction: discord.Interaction,
+    offer: str,
+    quantity: app_commands.Range[int, 1, 100000],
+    reason: app_commands.Range[str, 1, 500],
+):
+    async def tell_user(text: str):
+        await interaction.response.send_message(text, ephemeral=True)
+
+    if not poa_headers():
+        await tell_user(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests."
+        )
+        return
+    try:
+        nation, resource, trade_type, price = json.loads(offer)
+        assert isinstance(nation, str) and isinstance(resource, str)
+        assert isinstance(trade_type, str) and isinstance(price, int)
+    except (ValueError, TypeError, AssertionError):
+        await tell_user("Pick an offer from the list.")
+        return
+
+    offers, supported = await get_market_offers(2.0)
+    if supported is False:
+        await tell_user(TRADE_NEEDS_SITE_UPDATE)
+        return
+    listed = next(
+        (o for o in offers if offer_value(o) == offer), None
+    )
+    resource_name = (listed or {}).get("resource_name", resource)
+
+    payload = {
+        "user": str(interaction.user.id),
+        "nation": nation,
+        "resource": resource,
+        "trade_type": trade_type,
+        "price": price,
+        "quantity": quantity,
+        "reason": reason,
+    }
+    result = await post_request(interaction, MARKET_TRADE_ENDPOINT, payload)
+    if result is None:
+        return
+    status, data = result
+    forget_trade_user(interaction.user.id)
+
+    nation_text = discord.utils.escape_markdown(nation)
+    if status == 201 and data.get("change_id"):
+        filled = data.get("quantity", quantity)
+        # The offer is the nation's: a nation that sells is who the player buys from.
+        if "Sell" in trade_type:
+            action = f"buy **{filled} {resource_name}** from **{nation_text}**"
+        else:
+            action = f"sell **{filled} {resource_name}** to **{nation_text}**"
+        lines = [
+            f"{interaction.user.mention} requested to {action} at {price} each "
+            f"({filled * price} in total)"
+        ]
+        if filled < quantity:
+            lines.append(f"(The offer only had {filled} left.)")
+        lines += [
+            f"Reason: {discord.utils.escape_markdown(reason)}",
+            f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
+        ]
+        message = "\n".join(lines)
+    elif site_not_updated(status, data):
+        message = TRADE_NEEDS_SITE_UPDATE
+    else:
+        message = request_failed_message(status, data, f"Trade with **{nation_text}**")
+    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
+@trade_group.command(
+    name="complex",
+    description="Propose a trade route between your nation and another",
+)
+@app_commands.describe(
+    proposer="Your nation",
+    partner="The nation to trade with",
+    give="What your nation sends each turn, e.g. iron 2, wood 1",
+    get="What the partner sends each turn, e.g. food 3",
+    turns="How many turns the route lasts (leave empty for until cancelled)",
+    note="A note for the partner",
+)
+@app_commands.autocomplete(
+    proposer=ruled_nation_autocomplete,
+    partner=partner_nation_autocomplete,
+    give=resource_list_autocomplete,
+    get=resource_list_autocomplete,
+)
+async def trade_complex(
+    interaction: discord.Interaction,
+    proposer: str,
+    partner: str,
+    give: Optional[str] = None,
+    get: Optional[str] = None,
+    turns: Optional[app_commands.Range[int, 1, 1000]] = None,
+    note: Optional[app_commands.Range[str, 1, 300]] = None,
+):
+    async def tell_user(text: str):
+        await interaction.response.send_message(text, ephemeral=True)
+
+    if not poa_headers():
+        await tell_user(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests."
+        )
+        return
+
+    (user, user_supported), (resources, resources_supported) = await asyncio.gather(
+        get_trade_user(interaction.user.id, 2.0), get_trade_resources(2.0)
+    )
+    if user_supported is False or resources_supported is False:
+        await tell_user(TRADE_NEEDS_SITE_UPDATE)
+        return
+    if user_supported is None or resources_supported is None:
+        await tell_user(SITE_UNREACHABLE)
+        return
+    if user is None:
+        await tell_user(NO_SITE_ACCOUNT)
+        return
+    ruled = user.get("nations", [])
+    proposer_name = canonical_option(ruled, proposer)
+    if proposer_name is None:
+        if ruled:
+            await tell_user(
+                f"You can only propose trade routes for a nation you rule: {', '.join(ruled)}."
+            )
+        else:
+            await tell_user("You can only propose trade routes for a nation you rule, and you don't rule any.")
+        return
+    partner_name = canonical_option(await get_nation_names(), partner) or partner.strip()
+
+    sends, error = parse_resource_list(give, resources)
+    if error is None:
+        receives, error = parse_resource_list(get, resources)
+    if error:
+        await tell_user(error)
+        return
+    if not sends and not receives:
+        await tell_user("Say what each nation sends, in give, get, or both.")
+        return
+
+    payload = {
+        "user": str(interaction.user.id),
+        "proposer": proposer_name,
+        "partner": partner_name,
+        "proposer_sends": sends,
+        "partner_sends": receives,
+        "duration_ticks": turns or 0,
+        "note": note or "",
+    }
+    result = await post_request(interaction, TRADE_PROPOSE_ENDPOINT, payload)
+    if result is None:
+        return
+    status, data = result
+    forget_trade_user(interaction.user.id)
+
+    names = {r["key"]: r["name"] for r in resources}
+    a = discord.utils.escape_markdown(proposer_name)
+    b = discord.utils.escape_markdown(partner_name)
+    if status == 201 and (data.get("route_id") or data.get("change_id")):
+        lines = [
+            f"{interaction.user.mention} proposed a trade route between **{a}** and **{b}**"
+            f" ({f'{turns} turns' if turns else 'until cancelled'}):",
+            f"{a} sends: {discord.utils.escape_markdown(resource_list_text(sends, names))}",
+            f"{b} sends: {discord.utils.escape_markdown(resource_list_text(receives, names))}",
+        ]
+        if note:
+            lines.append(f"Note: {discord.utils.escape_markdown(note)}")
+        if data.get("change_id"):
+            lines.append(
+                f"An AI nation is involved, so it needs moderator approval: "
+                f"<{POA_BASE_URL}/changes/item/{data['change_id']}>"
+            )
+        else:
+            lines.append(f"Waiting for {b} to accept, on the site or with /trade accept.")
+        message = "\n".join(lines)
+    elif site_not_updated(status, data):
+        message = TRADE_NEEDS_SITE_UPDATE
+    else:
+        message = request_failed_message(status, data, "Trade route proposal")
+    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def answer_trade_route(interaction: discord.Interaction, route: str, action: str):
+    """Accept or reject (action) a pending route as the user, and reply."""
+    if not poa_headers():
+        await interaction.response.send_message(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests.",
+            ephemeral=True,
+        )
+        return
+    route_id = route.strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{24}", route_id):
+        await interaction.response.send_message("Pick a trade route from the list.", ephemeral=True)
+        return
+
+    user, _ = await get_trade_user(interaction.user.id, 1.5)
+    details = next((r for r in (user or {}).get("pending", []) if r.get("id") == route_id), None)
+
+    result = await post_request(
+        interaction, f"{POA_BASE_URL}{TRADE_ROUTES_PATH}/{route_id}/{action}",
+        {"user": str(interaction.user.id)},
+    )
+    if result is None:
+        return
+    status, data = result
+    forget_trade_user(interaction.user.id)
+
+    if 200 <= status < 300 and data.get("ok"):
+        verb = "accepted" if action == "accept" else "rejected"
+        if details:
+            resources, _ = await get_trade_resources(1.5)
+            names = {r["key"]: r["name"] for r in resources}
+            a = discord.utils.escape_markdown(details.get("proposer", ""))
+            b = discord.utils.escape_markdown(details.get("partner", ""))
+            message = "\n".join([
+                f"{interaction.user.mention} {verb} the trade route from **{a}** to **{b}**:",
+                f"{a} sends: {discord.utils.escape_markdown(resource_list_text(details.get('proposer_sends'), names))}",
+                f"{b} sends: {discord.utils.escape_markdown(resource_list_text(details.get('partner_sends'), names))}",
+            ])
+        else:
+            message = f"{interaction.user.mention}: {discord.utils.escape_markdown(data.get('message', verb))}"
+    elif site_not_updated(status, data):
+        message = TRADE_NEEDS_SITE_UPDATE
+    else:
+        message = request_failed_message(status, data, f"Trade route {action}")
+    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
+@trade_group.command(name="accept", description="Accept a trade route proposed to your nation")
+@app_commands.describe(route="The trade route to accept")
+@app_commands.autocomplete(route=pending_route_autocomplete)
+async def trade_accept(interaction: discord.Interaction, route: str):
+    await answer_trade_route(interaction, route, "accept")
+
+
+@trade_group.command(name="reject", description="Reject a trade route proposed to your nation")
+@app_commands.describe(route="The trade route to reject")
+@app_commands.autocomplete(route=pending_route_autocomplete)
+async def trade_reject(interaction: discord.Interaction, route: str):
+    await answer_trade_route(interaction, route, "reject")
+
+
+tree.add_command(trade_group)
 
 @tree.command(name="title", description="Roll a random character title of a given tier")
 @app_commands.choices(
