@@ -1200,50 +1200,38 @@ def resource_list_text(entries: list, names: dict) -> str:
     )
 
 
-def parse_resource_list(text: Optional[str], resources: list):
-    """Parse "iron 2, medicinal herbs 1" (or "2 iron") into
-    [{"resource": key, "quantity": n}]. Returns (entries, error)."""
-    if not text or not text.strip():
-        return [], None
-    by_name = {}
+def resource_key(name: str, resources: list):
+    """The key of the tradeable resource named `name` (by display name or
+    key, ignoring case), or None."""
+    wanted = " ".join(name.split()).lower()
     for r in resources:
-        by_name[r["name"].lower()] = r["key"]
-        by_name[r["key"].lower()] = r["key"]
-        by_name[r["key"].lower().replace("_", " ")] = r["key"]
-    entries, seen = [], set()
-    for part in text.split(","):
-        part = " ".join(part.split())
-        if not part:
-            continue
-        match = re.fullmatch(r"(.+?)\s+(\d+)", part) or re.fullmatch(r"(\d+)\s+(.+)", part)
-        if not match:
-            return None, f"'{part}' needs a resource and an amount, like 'iron 2'."
-        first, second = match.groups()
-        name, amount = (first, second) if second.isdigit() else (second, first)
-        key = by_name.get(name.lower())
-        if key is None:
-            return None, f"'{name}' isn't a resource that can be traded."
-        quantity = int(amount)
-        if quantity < 1:
-            return None, f"The amount of {name} must be at least 1."
-        if key in seen:
-            return None, f"{name} is listed twice."
-        seen.add(key)
-        entries.append({"resource": key, "quantity": quantity})
-    return entries, None
+        if wanted in (r["name"].lower(), r["key"].lower(), r["key"].lower().replace("_", " ")):
+            return r["key"]
+    return None
 
 
-async def resource_list_autocomplete(interaction: discord.Interaction, current: str):
-    """Completes the resource name of the last entry in "iron 2, fo"."""
+def resource_side(resource: Optional[str], amount: Optional[int], label: str, resources: list):
+    """One side of a trade route from its resource and amount options:
+    ([{"resource": key, "quantity": amount}] or [], error)."""
+    resource = (resource or "").strip()
+    if not resource and amount is None:
+        return [], None
+    if not resource:
+        return None, f"Pick the resource for {label}_amount in {label}."
+    if amount is None:
+        return None, f"Say how much {resource} in {label}_amount."
+    key = resource_key(resource, resources)
+    if key is None:
+        return None, f"'{resource}' isn't a resource that can be traded."
+    return [{"resource": key, "quantity": amount}], None
+
+
+async def trade_resource_autocomplete(interaction: discord.Interaction, current: str):
     resources, _ = await get_trade_resources()
-    head, _, last = current.rpartition(",")
-    prefix = f"{head}, " if head else ""
-    last = last.strip()
-    if re.search(r"\d", last):
-        options = [current] if current else []
-    else:
-        options = [prefix + name for name in match_choices(trade_resource_options(resources), last)]
-    return [app_commands.Choice(name=o[:100], value=o[:100]) for o in options if o]
+    return [
+        app_commands.Choice(name=n[:100], value=n[:100])
+        for n in match_choices(trade_resource_options(resources), current)
+    ]
 
 
 TRADE_TYPE_VERBS = {"Sell": "sells", "Buy": "buys", "Need to Buy": "needs to buy"}
@@ -1277,21 +1265,67 @@ async def market_offer_autocomplete(interaction: discord.Interaction, current: s
 
 def route_label(route: dict, names: dict) -> str:
     turns = f"{route['duration_ticks']} turns" if route.get("duration_ticks") else "until cancelled"
+    merchant = MERCHANT_LABEL if route.get("proposer_type") == "merchant" else ""
     return (
-        f"From {route.get('proposer')}: they send {resource_list_text(route.get('proposer_sends'), names)}; "
+        f"From {route.get('proposer')}{merchant}: they send {resource_list_text(route.get('proposer_sends'), names)}; "
         f"{route.get('partner')} sends {resource_list_text(route.get('partner_sends'), names)} ({turns})"
     )
 
 
+def resolve_party(text: str, nations: list, merchants: list):
+    """(name, "nation" | "merchant") for a trade party typed or picked as
+    "Name" or "Name (merchant company)", or None. A bare name that is both
+    a nation and a company means the nation, as on the site."""
+    text = text.strip()
+    if text.lower().endswith(MERCHANT_LABEL.strip().lower()):
+        bare = text[: -len(MERCHANT_LABEL.strip())].strip()
+        merchant = canonical_option(merchants, bare)
+        if merchant is not None:
+            return merchant, "merchant"
+        text = bare
+    nation = canonical_option(nations, text)
+    if nation is not None:
+        return nation, "nation"
+    merchant = canonical_option(merchants, text)
+    if merchant is not None:
+        return merchant, "merchant"
+    return None
+
+
+def party_options(nations: list, merchants: list) -> list:
+    """Autocomplete options for trade parties. A company's keeps its label,
+    so resolve_party can tell it apart from a nation with the same name."""
+    return nations + [m + MERCHANT_LABEL for m in merchants]
+
+
+def party_text(name: str, party_type: str) -> str:
+    text = discord.utils.escape_markdown(name)
+    return f"**{text}**{MERCHANT_LABEL}" if party_type == "merchant" else f"**{text}**"
+
+
 async def ruled_nation_autocomplete(interaction: discord.Interaction, current: str):
+    """The nations the user rules and the merchant companies they run."""
     user, _ = await get_trade_user(interaction.user.id)
-    nations = (user or {}).get("nations", [])
-    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(nations, current)]
+    options = party_options((user or {}).get("nations", []), (user or {}).get("merchants", []))
+    return [
+        app_commands.Choice(name=o[:100], value=o[:100])
+        for o in match_choices(options, current)
+        if len(o) <= 100
+    ]
+
+
+MERCHANT_LABEL = " (merchant company)"
 
 
 async def partner_nation_autocomplete(interaction: discord.Interaction, current: str):
-    names = await get_nation_names()
-    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(names, current)]
+    """Nations and merchant companies, which can both be trade partners."""
+    nations, (merchants, _) = await asyncio.gather(get_nation_names(), get_names("merchants"))
+    options = party_options(nations, merchants)
+    return [
+        app_commands.Choice(name=o[:100], value=o[:100])
+        for o in match_choices(options, current)
+        if len(o) <= 100
+    ]
 
 
 async def pending_route_autocomplete(interaction: discord.Interaction, current: str):
@@ -1394,28 +1428,32 @@ async def trade_simple(
 
 @trade_group.command(
     name="complex",
-    description="Propose a trade route between your nation and another",
+    description="Propose a trade route from your nation or merchant company",
 )
 @app_commands.describe(
-    proposer="Your nation",
-    partner="The nation to trade with",
-    give="What your nation sends each turn, e.g. iron 2, wood 1",
-    get="What the partner sends each turn, e.g. food 3",
+    proposer="Your nation or merchant company",
+    partner="The nation or merchant company to trade with",
+    give="The resource you send each turn",
+    give_amount="How much of it you send each turn",
+    get="The resource the partner sends each turn",
+    get_amount="How much of it the partner sends each turn",
     turns="How many turns the route lasts (leave empty for until cancelled)",
     note="A note for the partner",
 )
 @app_commands.autocomplete(
     proposer=ruled_nation_autocomplete,
     partner=partner_nation_autocomplete,
-    give=resource_list_autocomplete,
-    get=resource_list_autocomplete,
+    give=trade_resource_autocomplete,
+    get=trade_resource_autocomplete,
 )
 async def trade_complex(
     interaction: discord.Interaction,
     proposer: str,
     partner: str,
     give: Optional[str] = None,
+    give_amount: Optional[app_commands.Range[int, 1, 1000000]] = None,
     get: Optional[str] = None,
+    get_amount: Optional[app_commands.Range[int, 1, 1000000]] = None,
     turns: Optional[app_commands.Range[int, 1, 1000]] = None,
     note: Optional[app_commands.Range[str, 1, 300]] = None,
 ):
@@ -1442,31 +1480,58 @@ async def trade_complex(
         await tell_user(NO_SITE_ACCOUNT)
         return
     ruled = user.get("nations", [])
-    proposer_name = canonical_option(ruled, proposer)
-    if proposer_name is None:
-        if ruled:
+    run = user.get("merchants", [])
+    resolved = resolve_party(proposer, ruled, run)
+    if resolved is None and "merchants" not in user:
+        await tell_user(
+            f"You don't rule a nation named '{proposer.strip()}'. Proposing as a merchant company "
+            "needs an update to the Path of Ages site that isn't live yet."
+        )
+        return
+    if resolved is None:
+        yours = ruled + [m + MERCHANT_LABEL for m in run]
+        if yours:
             await tell_user(
-                f"You can only propose trade routes for a nation you rule: {', '.join(ruled)}."
+                "You can only propose trade routes for a nation you rule or a merchant company "
+                f"you run: {', '.join(yours)}."
             )
         else:
-            await tell_user("You can only propose trade routes for a nation you rule, and you don't rule any.")
+            await tell_user(
+                "You can only propose trade routes for a nation you rule or a merchant company "
+                "you run, and you don't have any."
+            )
         return
-    partner_name = canonical_option(await get_nation_names(), partner) or partner.strip()
+    proposer_name, proposer_type = resolved
+    # The partner can be a nation or a merchant company.
+    nations, (merchants, merchants_supported) = await asyncio.gather(
+        get_nation_names(), get_names("merchants", 2.0)
+    )
+    resolved = resolve_party(partner, nations, merchants)
+    if resolved is None and merchants_supported is False:
+        await tell_user(
+            f"No nation named '{partner.strip()}' was found. Trading with merchant companies "
+            "needs an update to the Path of Ages site that isn't live yet."
+        )
+        return
+    # Unknown names go to the site as nations, so it can say they don't exist.
+    partner_name, partner_type = resolved or (partner.strip(), "nation")
 
-    sends, error = parse_resource_list(give, resources)
+    sends, error = resource_side(give, give_amount, "give", resources)
     if error is None:
-        receives, error = parse_resource_list(get, resources)
+        receives, error = resource_side(get, get_amount, "get", resources)
     if error:
         await tell_user(error)
         return
     if not sends and not receives:
-        await tell_user("Say what each nation sends, in give, get, or both.")
+        await tell_user("Say what each side sends: give and give_amount, get and get_amount, or both.")
         return
 
     payload = {
         "user": str(interaction.user.id),
         "proposer": proposer_name,
+        "proposer_type": proposer_type,
         "partner": partner_name,
+        "partner_type": partner_type,
         "proposer_sends": sends,
         "partner_sends": receives,
         "duration_ticks": turns or 0,
@@ -1483,7 +1548,8 @@ async def trade_complex(
     b = discord.utils.escape_markdown(partner_name)
     if status == 201 and (data.get("route_id") or data.get("change_id")):
         lines = [
-            f"{interaction.user.mention} proposed a trade route between **{a}** and **{b}**"
+            f"{interaction.user.mention} proposed a trade route between "
+            f"{party_text(proposer_name, proposer_type)} and {party_text(partner_name, partner_type)}"
             f" ({f'{turns} turns' if turns else 'until cancelled'}):",
             f"{a} sends: {discord.utils.escape_markdown(resource_list_text(sends, names))}",
             f"{b} sends: {discord.utils.escape_markdown(resource_list_text(receives, names))}",
