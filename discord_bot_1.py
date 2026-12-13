@@ -75,6 +75,7 @@ LOG_CHANNEL_SUFFIX = "log"
 POA_BASE_URL = "https://pathofages.com"
 HELLO_ENDPOINT = f"{POA_BASE_URL}/api/hello"
 CHANGE_REQUEST_ENDPOINT = f"{POA_BASE_URL}/api/change-request"
+CREATE_REQUEST_ENDPOINT = f"{POA_BASE_URL}/api/create-request"
 NATION_LIST_ENDPOINT = f"{POA_BASE_URL}/api/hex-map/nation-list"
 POA_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
@@ -220,6 +221,52 @@ async def get_artifact_owner_options() -> list:
     )
 
 
+async def post_request(interaction: discord.Interaction, endpoint: str, payload: dict):
+    """Send a request to one of the site's API endpoints on behalf of whoever
+    ran the command. Replies with an error (publicly, apart from a missing
+    API key) and returns None if it couldn't be sent; otherwise returns
+    (status, data) with the interaction deferred, for the caller to reply."""
+    if not poa_headers():
+        await interaction.response.send_message(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests.",
+            ephemeral=True,
+        )
+        return None
+
+    await interaction.response.defer()
+
+    try:
+        async with aiohttp.ClientSession(timeout=POA_TIMEOUT) as session:
+            async with session.post(endpoint, json=payload, headers=poa_headers()) as resp:
+                status = resp.status
+                try:
+                    data = await resp.json()
+                except (aiohttp.ContentTypeError, ValueError):
+                    data = {}
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        await interaction.followup.send(f"Couldn't reach the Path of Ages site: {exc}")
+        return None
+    return status, data
+
+
+def short_display(text: str) -> str:
+    """`text` on one line, cut to DISPLAY_VALUE_LIMIT characters, with
+    markdown escaped, so long values (e.g. an artifact's effect
+    description) can't push a reply past Discord's 2000-character limit."""
+    shown = " ".join(str(text).split())
+    if len(shown) > DISPLAY_VALUE_LIMIT:
+        shown = shown[:DISPLAY_VALUE_LIMIT].rstrip() + "…"
+    return discord.utils.escape_markdown(shown)
+
+
+def request_failed_message(status: int, data: dict, what: str) -> str:
+    if status == 401:
+        return "The site rejected the bot's API key, so the request wasn't submitted."
+    error = data.get("error") or f"unexpected response from the site (status {status})"
+    return f"{what} failed: {discord.utils.escape_markdown(error)}"
+
+
 async def submit_change(
     interaction: discord.Interaction,
     data_type: str,
@@ -232,19 +279,8 @@ async def submit_change(
 ):
     """File a change request on the site setting `field` of the `data_type`
     item named `item_name` to `new_value`, on behalf of whoever ran the
-    command, and reply with the result (publicly, apart from a missing API
-    key). `display_value` is how the new value is shown in the reply, if
-    not just the value itself."""
-    if not poa_headers():
-        await interaction.response.send_message(
-            "The bot isn't set up with the site's API key (POA_API_KEY), "
-            "so it can't submit change requests.",
-            ephemeral=True,
-        )
-        return
-
-    await interaction.response.defer()
-
+    command, and reply with the result. `display_value` is how the new
+    value is shown in the reply, if not just the value itself."""
     # The requester is always whoever ran the command.
     payload = {
         "user": str(interaction.user.id),
@@ -253,30 +289,13 @@ async def submit_change(
         "new_data": {field: new_value},
         "reason": reason,
     }
-
-    try:
-        async with aiohttp.ClientSession(timeout=POA_TIMEOUT) as session:
-            async with session.post(
-                CHANGE_REQUEST_ENDPOINT, json=payload, headers=poa_headers()
-            ) as resp:
-                status = resp.status
-                try:
-                    data = await resp.json()
-                except (aiohttp.ContentTypeError, ValueError):
-                    data = {}
-    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        await interaction.followup.send(f"Couldn't reach the Path of Ages site: {exc}")
+    result = await post_request(interaction, CHANGE_REQUEST_ENDPOINT, payload)
+    if result is None:
         return
+    status, data = result
 
     item_text = discord.utils.escape_markdown(item_name)
-    shown = display_value if display_value is not None else str(new_value)
-    # Show multi-line values (effect descriptions) on one line.
-    shown = " ".join(shown.split())
-    # Keep long values (e.g. an artifact's effect description) from pushing
-    # the reply past Discord's 2000-character message limit.
-    if len(shown) > DISPLAY_VALUE_LIMIT:
-        shown = shown[:DISPLAY_VALUE_LIMIT].rstrip() + "…"
-    shown = discord.utils.escape_markdown(shown)
+    shown = short_display(display_value if display_value is not None else new_value)
     if status == 201 and data.get("change_id"):
         message = "\n".join(
             [
@@ -286,11 +305,45 @@ async def submit_change(
                 f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
             ]
         )
-    elif status == 401:
-        message = "The site rejected the bot's API key, so the request wasn't submitted."
     else:
-        error = data.get("error") or f"unexpected response from the site (status {status})"
-        message = f"Change request for **{item_text}** failed: {discord.utils.escape_markdown(error)}"
+        message = request_failed_message(status, data, f"Change request for **{item_text}**")
+
+    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def submit_create(
+    interaction: discord.Interaction,
+    data_type: str,
+    new_data: dict,
+    reason: str,
+    summary: str,
+):
+    """File a request on the site to create a new `data_type` item from
+    `new_data`, on behalf of whoever ran the command, and reply with the
+    result. `summary` describes the new item in the reply (markdown already
+    escaped)."""
+    payload = {
+        "user": str(interaction.user.id),
+        "data_type": data_type,
+        "new_data": new_data,
+        "reason": reason,
+    }
+    result = await post_request(interaction, CREATE_REQUEST_ENDPOINT, payload)
+    if result is None:
+        return
+    status, data = result
+
+    name_text = discord.utils.escape_markdown(new_data.get("name", ""))
+    if status == 201 and data.get("change_id"):
+        message = "\n".join(
+            [
+                f"{interaction.user.mention} requested a new {summary}",
+                f"Reason: {discord.utils.escape_markdown(reason)}",
+                f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
+            ]
+        )
+    else:
+        message = request_failed_message(status, data, f"Request to create **{name_text}**")
 
     await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
 
@@ -917,6 +970,127 @@ async def artifact_edit(
             return
 
     await submit_change(interaction, "artifacts", artifact, key, label, new_value, reason, display)
+
+
+class NewArtifactModal(discord.ui.Modal):
+    """Pop-up for a new artifact's effect description, which the site
+    requires. Submitting it files the creation request."""
+
+    def __init__(self, new_data: dict, reason: str):
+        super().__init__(title=f"New artifact: {new_data['name']}"[:45])
+        self.new_data = new_data
+        self.reason = reason
+        self.description = discord.ui.TextInput(
+            label="Effect description",
+            style=discord.TextStyle.paragraph,
+            max_length=4000,
+            required=True,
+        )
+        self.add_item(self.description)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        new_data = dict(self.new_data, effect_description=self.description.value.strip())
+        parts = [f"artifact **{discord.utils.escape_markdown(new_data['name'])}** ({new_data['rarity']})"]
+        if new_data.get("owner"):
+            parts.append(f"owner {discord.utils.escape_markdown(new_data['owner'])}")
+        if new_data.get("creator"):
+            parts.append(f"creator {discord.utils.escape_markdown(new_data['creator'])}")
+        summary = ", ".join(parts) + f": {short_display(new_data['effect_description'])}"
+        await submit_create(interaction, "artifacts", new_data, self.reason, summary)
+
+
+async def owner_autocomplete(interaction: discord.Interaction, current: str):
+    options = await get_artifact_owner_options()
+    return [app_commands.Choice(name=o[:100], value=o[:100]) for o in match_choices(options, current)]
+
+
+async def character_autocomplete(interaction: discord.Interaction, current: str):
+    names, _ = await get_names("characters")
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(names, current)]
+
+
+@tree.command(
+    name="artifact-new",
+    description="Request a new artifact (a moderator must approve it)",
+)
+@app_commands.describe(
+    name="The new artifact's name (must not already exist)",
+    rarity="The new artifact's rarity",
+    reason="Why you're requesting this artifact",
+    owner="Who owns it: a character, Unknown, or Lost in a region (optional)",
+    creator="The character who created it (optional; can't be changed later)",
+)
+@app_commands.choices(
+    rarity=[app_commands.Choice(name=r, value=r) for r in ARTIFACT_RARITIES]
+)
+@app_commands.autocomplete(owner=owner_autocomplete, creator=character_autocomplete)
+async def artifact_new(
+    interaction: discord.Interaction,
+    name: app_commands.Range[str, 1, 100],
+    rarity: app_commands.Choice[str],
+    reason: app_commands.Range[str, 1, 500],
+    owner: Optional[str] = None,
+    creator: Optional[str] = None,
+):
+    async def tell_user(text: str):
+        await interaction.response.send_message(text, ephemeral=True)
+
+    if not poa_headers():
+        await tell_user(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests."
+        )
+        return
+
+    name = name.strip()
+    if not name:
+        await tell_user("The artifact needs a name.")
+        return
+
+    # Creating needs the site's /api/create-request, which was added along
+    # with /api/names, so the name lists double as the check for it. Fetch
+    # them together to stay inside Discord's 3-second deadline.
+    (artifacts, supported), (characters, _), (regions, _) = await asyncio.gather(
+        get_names("artifacts", 2.0), get_names("characters", 2.0), get_names("regions", 2.0)
+    )
+    if supported is False:
+        await tell_user(
+            "Creating artifacts needs an update to the Path of Ages site that isn't live yet, "
+            "so nothing was sent."
+        )
+        return
+    if supported is None:
+        await tell_user("Couldn't reach the Path of Ages site. Try again.")
+        return
+    if name in artifacts:
+        await tell_user(f"An artifact named '{name}' already exists. Choose a different name.")
+        return
+
+    new_data = {"name": name, "rarity": rarity.value}
+    if owner:
+        owner_options = (
+            characters
+            + [ARTIFACT_OWNER_UNKNOWN]
+            + [ARTIFACT_OWNER_LOST_PREFIX + r for r in regions]
+        )
+        owner_value = canonical_option(owner_options, owner)
+        if owner_value is None:
+            await tell_user(
+                f"No character named '{owner}' was found. Owner can be a character, "
+                f"'{ARTIFACT_OWNER_UNKNOWN}', or 'Lost in' followed by a region."
+            )
+            return
+        new_data["owner"] = owner_value
+    if creator:
+        creator_value = canonical_option(characters, creator)
+        if creator_value is None:
+            await tell_user(f"No character named '{creator}' was found.")
+            return
+        new_data["creator"] = creator_value
+
+    # The effect description is required and often long, so it's typed in a
+    # pop-up; submitting the pop-up files the request.
+    await interaction.response.send_modal(NewArtifactModal(new_data, reason))
 
 
 @tree.command(name="title", description="Roll a random character title of a given tier")
