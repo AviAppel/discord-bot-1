@@ -68,7 +68,7 @@ NUMBERED_SESSION_START_PATTERN = re.compile(
 # /start-next-session only posts in channels active within this many days.
 ACTIVE_CHANNEL_DAYS = 30
 # ...and only if the previous session marker is at least this many days old.
-MIN_DAYS_BETWEEN_SESSIONS = 7
+MIN_DAYS_BETWEEN_SESSIONS = 4
 # /start-next-session also posts in every text channel whose name ends with this.
 LOG_CHANNEL_SUFFIX = "log"
 
