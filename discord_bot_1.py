@@ -68,7 +68,7 @@ NUMBERED_SESSION_START_PATTERN = re.compile(
 # /start-next-session only posts in channels active within this many days.
 ACTIVE_CHANNEL_DAYS = 30
 # ...and only if the previous session marker is at least this many days old.
-MIN_DAYS_BETWEEN_SESSIONS = 7
+MIN_DAYS_BETWEEN_SESSIONS = 4
 # /start-next-session also posts in every text channel whose name ends with this.
 LOG_CHANNEL_SUFFIX = "log"
 
@@ -259,6 +259,31 @@ async def post_request(interaction: discord.Interaction, endpoint: str, payload:
         await interaction.followup.send(f"Couldn't reach the Path of Ages site: {exc}")
         return None
     return status, data
+
+
+DISCORD_MESSAGE_LIMIT = 2000
+
+
+def split_message(lines, limit: int = DISCORD_MESSAGE_LIMIT) -> list:
+    """Join lines into as few messages as fit Discord's length limit,
+    breaking only between lines (a single over-long line is cut)."""
+    messages, current = [], ""
+    for line in lines:
+        line = line if len(line) <= limit else line[: limit - 1] + "…"
+        candidate = f"{current}\n{line}" if current else line
+        if len(candidate) > limit:
+            messages.append(current)
+            candidate = line
+        current = candidate
+    if current or not messages:
+        messages.append(current)
+    return messages
+
+
+async def send_lines(interaction: discord.Interaction, lines) -> None:
+    """Send lines as one followup, or several if they're over Discord's limit."""
+    for message in split_message(lines):
+        await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
 
 
 def short_display(text: str) -> str:
@@ -495,7 +520,7 @@ async def count_mrps(interaction: discord.Interaction):
             lines.append(f"  {name}: {count} (no session marker — whole history)")
 
     lines.append(f"Total: {total}")
-    await interaction.followup.send("\n".join(lines))
+    await send_lines(interaction, lines)
 
 
 @tree.command(
@@ -561,7 +586,7 @@ async def count_mrp_threads(interaction: discord.Interaction):
             lines.append(f"  {name}: {count} (no session marker — all threads)")
 
     lines.append(f"Total: {total}")
-    await interaction.followup.send("\n".join(lines))
+    await send_lines(interaction, lines)
 
 
 @tree.command(
@@ -684,7 +709,7 @@ async def start_next_session(interaction: discord.Interaction):
             continue
         lines.append(f"  {name}: posted session {next_number}")
 
-    await interaction.followup.send("\n".join(lines))
+    await send_lines(interaction, lines)
 
 
 @tree.command(name="hello",description="Call the Path of Ages hello API and return its response")
