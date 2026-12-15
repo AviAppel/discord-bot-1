@@ -1655,6 +1655,195 @@ async def title(interaction: discord.Interaction, tier: app_commands.Choice[str]
     await interaction.response.send_message(f"**{chosen['name']}** — {effect}")
 
 
+# The site's public unit list (the war calculator's /api/units): every unit
+# with its era, type, class and base stats. Cached, keeping the last good
+# copy if the site can't be reached.
+UNITS_CACHE_SECONDS = 600
+_units_cache = {"units": None, "fetched_at": 0.0}
+
+
+async def get_units(timeout_seconds: float = 2.5):
+    """The site's unit list, or None if it couldn't be fetched (and no
+    earlier copy is cached)."""
+    now = time.monotonic()
+    cached = _units_cache["units"]
+    if cached is not None and now - _units_cache["fetched_at"] < UNITS_CACHE_SECONDS:
+        return cached
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{POA_BASE_URL}/api/units") as resp:
+                data = await resp.json() if resp.status == 200 else None
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        data = None
+    if not isinstance(data, list):
+        return cached
+    _units_cache.update(units=data, fetched_at=now)
+    return data
+
+
+# Units whose prerequisites on the public /units page include a link (an
+# allied nation, artifact, spell or mercenary company) are never rolled.
+# The unit list has no prerequisites, so read them from the page's unit
+# cards, matched by unit id.
+_UNIT_CARD_TITLE = re.compile(r'<h2 class="uc-title">\s*<a href="/units/item/([0-9a-fA-F]{24})"')
+_UNIT_PREREQS = re.compile(r'<div class="uc-prereq">(.*?)</div>', re.S)
+_linked_prereq_cache = {"ids": None, "fetched_at": 0.0}
+
+
+def units_with_linked_prereqs(page: str):
+    """Ids of the units whose prerequisites contain a link, from the /units
+    page's HTML, or None if no unit cards were found in it."""
+    titles = list(_UNIT_CARD_TITLE.finditer(page))
+    if not titles:
+        return None
+    ids = set()
+    for i, title in enumerate(titles):
+        end = titles[i + 1].start() if i + 1 < len(titles) else len(page)
+        prereqs = _UNIT_PREREQS.search(page, title.end(), end)
+        if prereqs and "<a " in prereqs.group(1):
+            ids.add(title.group(1).lower())
+    return ids
+
+
+async def get_linked_prereq_unit_ids(timeout_seconds: float = 2.5):
+    """Cached units_with_linked_prereqs of the live /units page, or None if
+    it couldn't be read (and no earlier copy is cached)."""
+    now = time.monotonic()
+    cached = _linked_prereq_cache["ids"]
+    if cached is not None and now - _linked_prereq_cache["fetched_at"] < UNITS_CACHE_SECONDS:
+        return cached
+    try:
+        timeout = aiohttp.ClientTimeout(total=timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{POA_BASE_URL}/units") as resp:
+                page = await resp.text() if resp.status == 200 else ""
+    except (aiohttp.ClientError, asyncio.TimeoutError, UnicodeDecodeError):
+        page = ""
+    ids = units_with_linked_prereqs(page) if page else None
+    if ids is None:
+        return cached
+    _linked_prereq_cache.update(ids=ids, fetched_at=now)
+    return ids
+
+
+def unit_strength(unit: dict):
+    """A unit's strength from its base stats (no nation buffs): the site's
+    calculate_unit_strength (calculations/field_calculations.py), which uses
+    the unit creator's per-stat point weights."""
+    melee, cavalry = unit.get("isMelee"), unit.get("isCavalry")
+    ranged, support = unit.get("isRanged"), unit.get("isSupport")
+    is_infantry = melee and not cavalry and not support
+
+    def stat(key):
+        value = unit.get(key)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    strength = 0
+    if (hp := stat("hp")) is not None:
+        strength += max(0, hp - 1 - (2 if is_infantry else 0))
+    if (morale := stat("morale")) is not None:
+        strength += (morale - 1) * 2
+    if (damage := stat("damage")) is not None:
+        strength += damage * 3
+    if (retaliation := stat("retaliationDamage")) is not None:
+        strength += retaliation * 2
+    if (speed := stat("speed")) is not None:
+        strength += max(0, (speed - (1 if cavalry else 0)) * 2)
+    if (armor := stat("armor")) is not None:
+        strength += armor * 4
+    low, high = stat("minRange"), stat("maxRange")
+    if low is not None or high is not None:
+        low = high if low is None else low
+        high = low if high is None else high
+        strength += (high - low) * 2 + max(0, high - 1 - (1 if ranged else 0)) * 4
+    return int(strength) if float(strength).is_integer() else strength
+
+
+def unit_modality(unit: dict) -> str:
+    if unit.get("unitType") == "Naval":
+        return "naval"
+    return "support" if unit.get("isSupport") else "land"
+
+
+def unit_is_imperial(unit: dict) -> bool:
+    return "imperial" in (unit.get("unitClass") or "").lower()
+
+
+MAX_UNIT_ROLLS = 10
+
+
+@tree.command(name="random-unit", description="Roll random units and show their unit strength")
+@app_commands.describe(
+    quantity=f"How many units to roll (1-{MAX_UNIT_ROLLS}, default 1)",
+    era="Which era's units (default: both)",
+    imperial="Include or exclude imperial units (default: include)",
+    modality="Land, naval or support units (default: all)",
+)
+@app_commands.choices(
+    era=[
+        app_commands.Choice(name="Classical", value="Classical"),
+        app_commands.Choice(name="Medieval", value="Medieval"),
+        app_commands.Choice(name="Both", value="both"),
+    ],
+    imperial=[
+        app_commands.Choice(name="Include", value="include"),
+        app_commands.Choice(name="Exclude", value="exclude"),
+    ],
+    modality=[
+        app_commands.Choice(name="Land", value="land"),
+        app_commands.Choice(name="Naval", value="naval"),
+        app_commands.Choice(name="Support", value="support"),
+        app_commands.Choice(name="All", value="all"),
+    ],
+)
+async def random_unit(
+    interaction: discord.Interaction,
+    quantity: app_commands.Range[int, 1, MAX_UNIT_ROLLS] = 1,
+    era: Optional[app_commands.Choice[str]] = None,
+    imperial: Optional[app_commands.Choice[str]] = None,
+    modality: Optional[app_commands.Choice[str]] = None,
+):
+    amount = quantity
+    if amount > MAX_UNIT_ROLLS:
+        await interaction.response.send_message(
+            f"Roll up to {MAX_UNIT_ROLLS} units at a time.", ephemeral=True
+        )
+        return
+    era_value = era.value if era else "both"
+    imperial_value = imperial.value if imperial else "include"
+    modality_value = modality.value if modality else "all"
+
+    units, linked = await asyncio.gather(get_units(), get_linked_prereq_unit_ids())
+    if units is None or linked is None:
+        await interaction.response.send_message(SITE_UNREACHABLE, ephemeral=True)
+        return
+    eras = ("Classical", "Medieval") if era_value == "both" else (era_value,)
+    pool = [
+        u for u in units
+        if isinstance(u, dict) and u.get("name")
+        and u.get("unitClass") != "Ruler Unit"
+        and str(u.get("id", "")).lower() not in linked
+        and u.get("era") in eras
+        and (imperial_value == "include" or not unit_is_imperial(u))
+        and (modality_value == "all" or unit_modality(u) == modality_value)
+    ]
+    if not pool:
+        await interaction.response.send_message("No units match those options.", ephemeral=True)
+        return
+
+    def line(unit):
+        kind = f"{unit['era']} {'imperial ' if unit_is_imperial(unit) else ''}{unit_modality(unit)} unit"
+        return (
+            f"**{discord.utils.escape_markdown(unit['name'])}** ({kind}): "
+            f"unit strength **{unit_strength(unit)}**"
+        )
+
+    await interaction.response.send_message(
+        "\n".join(line(u) for u in random.choices(pool, k=amount)),
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+
 if __name__ == "__main__":
     token = os.environ["DISCORD_BOT_TOKEN"]
     client.run(token)
