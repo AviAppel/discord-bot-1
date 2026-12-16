@@ -245,7 +245,8 @@ async def post_request(interaction: discord.Interaction, endpoint: str, payload:
         )
         return None
 
-    await interaction.response.defer()
+    if not interaction.response.is_done():
+        await interaction.response.defer()
 
     try:
         async with aiohttp.ClientSession(timeout=POA_TIMEOUT) as session:
@@ -1365,6 +1366,87 @@ async def pending_route_autocomplete(interaction: discord.Interaction, current: 
     ]
 
 
+# /trade simple's slot tracking: trade-log holds each nation's slot history
+# for the session, as "Export Slots: X -> Y" / "Import Slots: A -> B" lines.
+TRADE_LOG_CHANNEL = "trade-log"
+# Messages read back through trade-log looking for the session start.
+TRADE_LOG_SCAN_LIMIT = 2000
+SLOT_LINE_PATTERNS = {
+    kind: re.compile(rf"{kind}\s+slots\s*:\s*\**\s*(-?\d+)\s*(?:->|→|=>)\s*(-?\d+)", re.IGNORECASE)
+    for kind in ("export", "import")
+}
+# In the bot's own trade-log posts, the nation whose slots the lines are for.
+SLOTS_NATION_LINE = "Slots used by:"
+SLOTS_NATION_PATTERN = re.compile(r"^Slots used by:\s*\**(.+?)\**\s*$", re.IGNORECASE | re.MULTILINE)
+
+
+def trade_log_channel(guild):
+    if guild is None:
+        return None
+    return next(
+        (c for c in guild.text_channels if c.name.lower() == TRADE_LOG_CHANNEL), None
+    )
+
+
+def unescape_markdown(text: str) -> str:
+    return re.sub(r"\\([\\*_~`|>])", r"\1", text)
+
+
+def message_slot_nations(message, bot_user) -> Optional[str]:
+    """For the bot's own posts, the nation named on their "Slots used by:"
+    line (they also name the other side of the trade); None otherwise."""
+    if bot_user is None or message.author.id != bot_user.id:
+        return None
+    match = SLOTS_NATION_PATTERN.search(message.content)
+    return unescape_markdown(match.group(1)).strip() if match else ""
+
+
+def mentions_nation(text: str, nation: str) -> bool:
+    return re.search(
+        rf"(?<![\w]){re.escape(nation)}(?![\w])", unescape_markdown(text), re.IGNORECASE
+    ) is not None
+
+
+async def slots_from_trade_log(channel, nation: str, kinds, bot_user) -> dict:
+    """{kind: remaining} from the newest trade-log messages since the last
+    START OF SESSION that give `nation`'s remaining export/import slots
+    ("Export Slots: X -> Y" means Y remain). A kind not found is left out."""
+    found = {}
+    async for message in channel.history(limit=TRADE_LOG_SCAN_LIMIT):
+        content = message.content or ""
+        if SESSION_START_PATTERN.search(content) and not any(
+            p.search(content) for p in SLOT_LINE_PATTERNS.values()
+        ):
+            break
+        own = message_slot_nations(message, bot_user)
+        if own is not None:
+            about_nation = own.lower() == nation.lower()
+        else:
+            about_nation = mentions_nation(content, nation)
+        if not about_nation:
+            continue
+        for kind in kinds:
+            if kind in found:
+                continue
+            match = SLOT_LINE_PATTERNS[kind].search(content)
+            if match:
+                found[kind] = int(match.group(2))
+        if all(kind in found for kind in kinds):
+            break
+    return found
+
+
+async def ruled_nation_only_autocomplete(interaction: discord.Interaction, current: str):
+    """The nations the user rules."""
+    user, _ = await get_trade_user(interaction.user.id)
+    nations = (user or {}).get("nations", [])
+    return [
+        app_commands.Choice(name=n[:100], value=n[:100])
+        for n in match_choices(nations, current)
+        if len(n) <= 100
+    ]
+
+
 trade_group = app_commands.Group(name="trade", description="Trade with other nations")
 
 
@@ -1376,13 +1458,19 @@ trade_group = app_commands.Group(name="trade", description="Trade with other nat
     offer="The market offer to fill",
     quantity="How many to buy or sell",
     reason="Why you're making this trade",
+    nation="Your nation making the trade (for slots; not needed if you rule just one)",
+    export_slots_used="Export slots this trade uses (adds your remaining slots to the reason)",
+    import_slots_used="Import slots this trade uses (adds your remaining slots to the reason)",
 )
-@app_commands.autocomplete(offer=market_offer_autocomplete)
+@app_commands.autocomplete(offer=market_offer_autocomplete, nation=ruled_nation_only_autocomplete)
 async def trade_simple(
     interaction: discord.Interaction,
     offer: str,
     quantity: app_commands.Range[int, 1, 100000],
     reason: app_commands.Range[str, 1, 500],
+    nation: Optional[str] = None,
+    export_slots_used: Optional[app_commands.Range[int, 1, 100]] = None,
+    import_slots_used: Optional[app_commands.Range[int, 1, 100]] = None,
 ):
     async def tell_user(text: str):
         await interaction.response.send_message(text, ephemeral=True)
@@ -1393,6 +1481,7 @@ async def trade_simple(
             "so it can't submit change requests."
         )
         return
+    my_nation_input = nation
     try:
         nation, resource, trade_type, price = json.loads(offer)
         assert isinstance(nation, str) and isinstance(resource, str)
@@ -1410,6 +1499,77 @@ async def trade_simple(
     )
     resource_name = (listed or {}).get("resource_name", resource)
 
+    # Slots: the user's own nation's remaining export/import slots, from
+    # trade-log since the session started, else from the site.
+    used = {k: v for k, v in (("export", export_slots_used), ("import", import_slots_used)) if v}
+    my_nation = None
+    slot_lines = []
+    if used:
+        user, user_supported = await get_trade_user(interaction.user.id, 2.0)
+        if user_supported is None:
+            await tell_user(SITE_UNREACHABLE)
+            return
+        if user is None:
+            await tell_user(NO_SITE_ACCOUNT)
+            return
+        ruled = user.get("nations", [])
+        if my_nation_input:
+            my_nation = canonical_option(ruled, my_nation_input)
+            if my_nation is None:
+                await tell_user(
+                    f"You don't rule a nation named '{my_nation_input.strip()}'"
+                    + (f". Your nations: {', '.join(ruled)}." if ruled else ".")
+                )
+                return
+        elif len(ruled) == 1:
+            my_nation = ruled[0]
+        elif ruled:
+            await tell_user(f"Pick which of your nations is trading, in nation: {', '.join(ruled)}.")
+            return
+        else:
+            await tell_user("You don't rule a nation, so there are no slots to count.")
+            return
+
+        await interaction.response.defer()
+        log_channel = trade_log_channel(interaction.guild)
+        remaining = {}
+        if log_channel is not None:
+            try:
+                remaining = await slots_from_trade_log(log_channel, my_nation, list(used), client.user)
+            except discord.Forbidden:
+                remaining = {}
+        site_slots = (user.get("slots") or {}).get(my_nation) or {}
+        for kind in used:
+            if kind not in remaining and isinstance(site_slots.get(kind), int):
+                remaining[kind] = site_slots[kind]
+        missing = [kind for kind in used if kind not in remaining]
+        if missing:
+            why = (
+                "the Path of Ages site doesn't share remaining slots with the bot yet"
+                if "slots" not in user else "the site has no value for them yet"
+            )
+            await interaction.followup.send(
+                f"Couldn't find **{discord.utils.escape_markdown(my_nation)}**'s remaining "
+                f"{' and '.join(missing)} slots: there's no earlier message for it in "
+                f"#{TRADE_LOG_CHANNEL} this session, and {why}. Nothing was submitted.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        short = [k for k in used if used[k] > remaining[k]]
+        if short:
+            await interaction.followup.send(
+                f"**{discord.utils.escape_markdown(my_nation)}** doesn't have enough slots left: "
+                + ", ".join(f"{remaining[k]} {k} left, {used[k]} needed" for k in short)
+                + ". Nothing was submitted.",
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            return
+        slot_lines = [
+            f"{kind.title()} Slots: {remaining[kind]} -> {remaining[kind] - used[kind]}"
+            for kind in ("export", "import") if kind in used
+        ]
+
+    full_reason = "\n".join([reason] + slot_lines)
     payload = {
         "user": str(interaction.user.id),
         "nation": nation,
@@ -1417,7 +1577,7 @@ async def trade_simple(
         "trade_type": trade_type,
         "price": price,
         "quantity": quantity,
-        "reason": reason,
+        "reason": full_reason,
     }
     result = await post_request(interaction, MARKET_TRADE_ENDPOINT, payload)
     if result is None:
@@ -1439,11 +1599,24 @@ async def trade_simple(
         ]
         if filled < quantity:
             lines.append(f"(The offer only had {filled} left.)")
-        lines += [
-            f"Reason: {discord.utils.escape_markdown(reason)}",
-            f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
-        ]
+        lines.append(f"Reason: {discord.utils.escape_markdown(reason)}")
+        if slot_lines:
+            lines.append(f"{SLOTS_NATION_LINE} **{discord.utils.escape_markdown(my_nation)}**")
+            lines += slot_lines
+        lines.append(f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>")
         message = "\n".join(lines)
+        await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+        # Keep trade-log's slot history complete.
+        log_channel = trade_log_channel(interaction.guild) if slot_lines else None
+        if log_channel is not None and log_channel.id != interaction.channel_id:
+            try:
+                await log_channel.send(message, allowed_mentions=discord.AllowedMentions.none())
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    f"(Couldn't post this in #{TRADE_LOG_CHANNEL}: the bot has no permission there.)",
+                    ephemeral=True,
+                )
+        return
     elif site_not_updated(status, data):
         message = TRADE_NEEDS_SITE_UPDATE
     else:
