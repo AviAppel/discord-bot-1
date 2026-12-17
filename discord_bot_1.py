@@ -1832,6 +1832,187 @@ async def trade_reject(interaction: discord.Interaction, route: str):
 
 tree.add_command(trade_group)
 
+
+# /research: assign research points to a tech, like the "Investing" boxes in
+# the tech tree on a nation's own page.
+RESEARCH_USER_PATH = "/api/research/for-user"
+RESEARCH_ENDPOINT = f"{POA_BASE_URL}/api/research"
+RESEARCH_CACHE_SECONDS = 30
+RESEARCH_NEEDS_SITE_UPDATE = (
+    "Assigning research from Discord needs an update to the Path of Ages site "
+    "that isn't live yet, so nothing was sent."
+)
+
+
+async def get_research_user(user_id: int, timeout_seconds: float = 2.5):
+    """({"<nation>": {"research": {...}, "techs": [...]}} or None, supported)
+    for the nations a Discord user rules. None when the site has no player
+    for them; supported is False when the site lacks the endpoint, None
+    when it couldn't be reached."""
+    status, data = await site_get(f"{RESEARCH_USER_PATH}/{user_id}", RESEARCH_CACHE_SECONDS, timeout_seconds)
+    if status == 200:
+        nations = data.get("nations")
+        return (nations if isinstance(nations, dict) else {}), True
+    if status == 404 and data.get("error"):
+        return None, True
+    return None, (False if status == 404 else None)
+
+
+def forget_research_user(user_id: int):
+    _site_cache.pop(f"{RESEARCH_USER_PATH}/{user_id}", None)
+
+
+def research_free(research: dict) -> int:
+    """Research points not yet assigned this session."""
+    budget = (research.get("production") or 0) - (research.get("other_consumption") or 0)
+    return budget - (research.get("assigned") or 0)
+
+
+def tech_label(tech: dict) -> str:
+    text = f"{tech.get('name', tech.get('key'))} ({tech.get('type') or 'tech'}): {tech.get('invested', 0)}/{tech.get('cost', 0)}"
+    if tech.get("investing"):
+        text += f", +{tech['investing']} this session"
+    return text
+
+
+def pick_research_nation(nations: dict, typed: Optional[str]):
+    """(nation name or None, error message or None)."""
+    names = sorted(nations)
+    if typed:
+        match = canonical_option(names, typed)
+        if match:
+            return match, None
+        if not names:
+            return None, "You don't rule a nation, so there's no research to assign."
+        return None, f"You don't rule a nation named '{typed.strip()}'. Your nations: {', '.join(names)}."
+    if len(names) == 1:
+        return names[0], None
+    if not names:
+        return None, "You don't rule a nation, so there's no research to assign."
+    return None, f"Pick which of your nations is researching, in nation: {', '.join(names)}."
+
+
+async def research_nation_autocomplete(interaction: discord.Interaction, current: str):
+    nations, _ = await get_research_user(interaction.user.id)
+    return [
+        app_commands.Choice(name=n[:100], value=n[:100])
+        for n in match_choices(sorted(nations or {}), current)
+        if len(n) <= 100
+    ]
+
+
+async def research_tech_autocomplete(interaction: discord.Interaction, current: str):
+    nations, _ = await get_research_user(interaction.user.id)
+    nation, _ = pick_research_nation(nations or {}, getattr(interaction.namespace, "nation", None))
+    if not nation:
+        return []
+    techs = {tech_label(t)[:100]: t["key"] for t in nations[nation].get("techs", []) if t.get("key")}
+    return [
+        app_commands.Choice(name=label, value=techs[label][:100])
+        for label in match_choices(list(techs), current)
+    ]
+
+
+@tree.command(
+    name="research",
+    description="Assign research points to a tech for your nation (a moderator must approve it)",
+)
+@app_commands.describe(
+    tech="The tech to research (prerequisites met, not researched yet)",
+    points="Research points to invest in it this session (replaces the current amount; 0 clears it)",
+    reason="Why you're researching this",
+    nation="Your nation (not needed if you rule just one)",
+)
+@app_commands.autocomplete(tech=research_tech_autocomplete, nation=research_nation_autocomplete)
+async def research(
+    interaction: discord.Interaction,
+    tech: str,
+    points: app_commands.Range[int, 0, 1000],
+    reason: app_commands.Range[str, 1, 500],
+    nation: Optional[str] = None,
+):
+    async def tell_user(text: str):
+        await interaction.response.send_message(text, ephemeral=True)
+
+    if not poa_headers():
+        await tell_user(
+            "The bot isn't set up with the site's API key (POA_API_KEY), "
+            "so it can't submit change requests."
+        )
+        return
+
+    nations, supported = await get_research_user(interaction.user.id, 2.0)
+    if supported is False:
+        await tell_user(RESEARCH_NEEDS_SITE_UPDATE)
+        return
+    if supported is None:
+        await tell_user(SITE_UNREACHABLE)
+        return
+    if nations is None:
+        await tell_user(NO_SITE_ACCOUNT)
+        return
+    nation_name, error = pick_research_nation(nations, nation)
+    if error:
+        await tell_user(error)
+        return
+
+    techs = nations[nation_name].get("techs", [])
+    wanted = tech.strip().lower()
+    chosen = next(
+        (t for t in techs if wanted in (str(t.get("key", "")).lower(), str(t.get("name", "")).lower())),
+        None,
+    )
+    if chosen is None:
+        await tell_user(
+            f"**{discord.utils.escape_markdown(nation_name)}** can't research '{tech.strip()}' now: "
+            "pick a tech from the list (its prerequisites must be met and it can't be researched already)."
+        )
+        return
+
+    payload = {
+        "user": str(interaction.user.id),
+        "nation": nation_name,
+        "tech": chosen["key"],
+        "points": points,
+        "reason": reason,
+    }
+    result = await post_request(interaction, RESEARCH_ENDPOINT, payload)
+    if result is None:
+        return
+    status, data = result
+    forget_research_user(interaction.user.id)
+
+    nation_text = discord.utils.escape_markdown(nation_name)
+    if status == 201 and data.get("change_id"):
+        done = data.get("tech") or {}
+        research_now = data.get("research") or {}
+        name = discord.utils.escape_markdown(str(done.get("name", chosen.get("name"))))
+        if points:
+            action = f"invest **{points}** research in **{name}** for **{nation_text}**"
+        else:
+            action = f"stop investing research in **{name}** for **{nation_text}**"
+        lines = [f"{interaction.user.mention} requested to {action}"]
+        lines.append(
+            f"{name}: {done.get('invested', 0)}/{done.get('cost', 0)} invested, "
+            f"+{done.get('investing', points)} this session"
+        )
+        if research_now:
+            budget = (research_now.get("production") or 0) - (research_now.get("other_consumption") or 0)
+            lines.append(
+                f"Research this session: {research_now.get('assigned', 0)} of {budget} assigned "
+                f"({research_free(research_now)} free)"
+            )
+        lines += [
+            f"Reason: {discord.utils.escape_markdown(reason)}",
+            f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>",
+        ]
+        message = "\n".join(lines)
+    elif site_not_updated(status, data):
+        message = RESEARCH_NEEDS_SITE_UPDATE
+    else:
+        message = request_failed_message(status, data, f"Research for **{nation_text}**")
+    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+
 @tree.command(name="title", description="Roll a random character title of a given tier")
 @app_commands.choices(
     tier=[
