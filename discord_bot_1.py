@@ -1869,6 +1869,116 @@ async def random_unit(
         allowed_mentions=discord.AllowedMentions.none(),
     )
 
+# /religion-finder: religions related to a named one by how many of the seven
+# tenets they share (site endpoint /api/religions, needs the API key).
+RELIGIONS_PATH = "/api/religions"
+RELIGIONS_CACHE_SECONDS = 60
+RELIGION_TENETS = ["faith", "integrity", "empathy", "death", "pleasure", "aspiration", "funeral"]
+KINDRED_MIN_SHARED = 5  # 5 or more shared tenets: kindred
+ALIEN_MAX_SHARED = 2    # 2 or fewer: alien; anything between: neutral
+RELIGIONS_NEED_SITE_UPDATE = (
+    "/religion-finder needs an update to the Path of Ages site that isn't live yet."
+)
+
+
+async def get_religions():
+    """(religions, supported): the site's religions as dicts with "name" and
+    "tenets", or None if the site couldn't be reached. supported is False
+    when the site doesn't have /api/religions yet."""
+    status, data = await site_get(RELIGIONS_PATH, RELIGIONS_CACHE_SECONDS)
+    if status is None:
+        return None, True
+    if site_not_updated(status, data):
+        return [], False
+    if status != 200:
+        return None, True
+    religions = [
+        r for r in data.get("religions", [])
+        if isinstance(r, dict) and r.get("name") and isinstance(r.get("tenets"), dict)
+    ]
+    return religions, True
+
+
+def shared_tenets(a: dict, b: dict) -> list:
+    """The tenets two religions hold the same stance on."""
+    return [t for t in RELIGION_TENETS if (a["tenets"].get(t) or "None") == (b["tenets"].get(t) or "None")]
+
+
+def religion_relationship(shared: int) -> str:
+    if shared >= KINDRED_MIN_SHARED:
+        return "kindred"
+    if shared <= ALIEN_MAX_SHARED:
+        return "alien"
+    return "neutral"
+
+
+async def religion_name_autocomplete(interaction: discord.Interaction, current: str):
+    religions, _ = await get_religions()
+    names = [r["name"] for r in religions or []]
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(names, current)]
+
+
+@tree.command(name="religion-finder", description="List religions that are kindred, neutral or alien to a religion")
+@app_commands.describe(
+    name="The religion to compare others with",
+    relationship=(
+        f"Kindred: {KINDRED_MIN_SHARED}+ tenets the same; alien: {ALIEN_MAX_SHARED} or fewer; "
+        "neutral: in between"
+    ),
+)
+@app_commands.choices(
+    relationship=[
+        app_commands.Choice(name="Kindred", value="kindred"),
+        app_commands.Choice(name="Neutral", value="neutral"),
+        app_commands.Choice(name="Alien", value="alien"),
+    ],
+)
+@app_commands.autocomplete(name=religion_name_autocomplete)
+async def religion_finder(
+    interaction: discord.Interaction,
+    name: str,
+    relationship: app_commands.Choice[str],
+):
+    await interaction.response.defer()
+    religions, supported = await get_religions()
+    if not supported:
+        await interaction.followup.send(RELIGIONS_NEED_SITE_UPDATE)
+        return
+    if religions is None:
+        await interaction.followup.send(SITE_UNREACHABLE)
+        return
+
+    wanted = name.strip().lower()
+    religion = next((r for r in religions if r["name"].lower() == wanted), None)
+    if religion is None:
+        await interaction.followup.send(
+            f"No religion is named **{discord.utils.escape_markdown(name.strip())}**.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return
+
+    matches = []
+    for other in religions:
+        if other is religion:
+            continue
+        shared = len(shared_tenets(religion, other))
+        if religion_relationship(shared) == relationship.value:
+            matches.append((shared, other["name"]))
+    matches.sort(key=lambda m: (-m[0], m[1].lower()))
+
+    title = discord.utils.escape_markdown(religion["name"])
+    if not matches:
+        await interaction.followup.send(
+            f"No religions are {relationship.value} to **{title}**.",
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return
+    lines = [f"**{len(matches)}** {'religion is' if len(matches) == 1 else 'religions are'} "
+             f"{relationship.value} to **{title}** (tenets the same, of {len(RELIGION_TENETS)}):"]
+    lines += [f"- {discord.utils.escape_markdown(n)}: {shared}" for shared, n in matches]
+    await send_lines(interaction, lines)
+
+
 if __name__ == "__main__":
     token = os.environ["DISCORD_BOT_TOKEN"]
     client.run(token)
