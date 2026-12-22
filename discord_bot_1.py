@@ -7,6 +7,7 @@ import os
 import random
 import re
 import time
+import urllib.parse
 from typing import Optional
 
 import aiohttp
@@ -2331,6 +2332,66 @@ async def religion_finder(
              f"{relationship.value} to **{title}** (tenets the same, of {len(RELIGION_TENETS)}):"]
     lines += [f"- {discord.utils.escape_markdown(n)}: {shared}" for shared, n in matches]
     await send_lines(interaction, lines)
+
+
+# /election: two random candidates to rule a nation. The site rolls them
+# (endpoint /api/election, needs the API key) and saves nothing.
+ELECTION_PATH = "/api/election"
+ELECTION_NEEDS_SITE_UPDATE = (
+    "/election needs an update to the Path of Ages site that isn't live yet."
+)
+
+
+async def get_election(nation: str):
+    """(status, data) of a new election roll from the site. Never cached, so
+    every election is a new roll."""
+    path = f"{ELECTION_PATH}?{urllib.parse.urlencode({'nation': nation})}"
+    result = await site_get(path, 0, timeout_seconds=15)
+    _site_cache.pop(path, None)
+    return result
+
+
+def candidate_lines(number: int, candidate: dict) -> list:
+    titles = [f"{t['name']} (tier {t['tier']})" for t in candidate.get("titles", [])]
+    details = {
+        "Strengths": ", ".join(candidate.get("strengths", [])),
+        "Weaknesses": ", ".join(candidate.get("weaknesses", [])),
+        "Titles": ", ".join(titles),
+        "Race": candidate.get("race"),
+        "Culture": candidate.get("culture"),
+        "Religion": candidate.get("religion"),
+    }
+    return ["", f"**Candidate {number}: {candidate.get('ruler_type')}**"] + [
+        f"- {label}: {short_display(value or 'None')}" for label, value in details.items()
+    ]
+
+
+@tree.command(name="election", description="Roll two random candidates to rule a nation")
+@app_commands.describe(nation="The nation holding the election")
+@app_commands.autocomplete(nation=nation_autocomplete)
+async def election(interaction: discord.Interaction, nation: str):
+    await interaction.response.defer()
+    wanted = nation.strip()
+    # The site matches names exactly, so correct the capitalization if needed.
+    names = await get_nation_names()
+    if wanted not in names:
+        wanted = next((n for n in names if n.lower() == wanted.lower()), wanted)
+
+    status, data = await get_election(wanted)
+    candidates = data.get("candidates") or []
+    if site_not_updated(status, data):
+        reply = [ELECTION_NEEDS_SITE_UPDATE]
+    elif status == 404:
+        reply = [f"No nation is named **{short_display(wanted)}**."]
+    elif status != 200:
+        reply = [SITE_UNREACHABLE]
+    elif not candidates:
+        reply = [f"**{short_display(wanted)}** has no pops to pick candidates from."]
+    else:
+        reply = [f"**Election in {short_display(data.get('nation') or wanted)}**"]
+        for number, candidate in enumerate(candidates, start=1):
+            reply += candidate_lines(number, candidate)
+    await send_lines(interaction, reply)
 
 
 if __name__ == "__main__":
