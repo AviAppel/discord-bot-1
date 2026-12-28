@@ -2035,6 +2035,130 @@ async def title(interaction: discord.Interaction, tier: app_commands.Choice[str]
     await interaction.response.send_message(f"**{chosen['name']}** — {effect}")
 
 
+# The results /djinn-check rolls from, all equally likely.
+DJINN_RESULTS = [
+    "Gather Resources",
+    "Expand Territory",
+    "Train an Heir",
+    "Improve Diplomatic Relations",
+    "Explore",
+    "Establish Trade",
+    "Reduce Military Cost",
+    "Raise Attack / Defense",
+    "Buff Units",
+    "Improve Strategy",
+    "Improve Rulership",
+    "Improve Charisma",
+    "Improve Cunning",
+    "Improve Magic",
+    "Improve Prowess",
+    "Reduce Tech Cost",
+    "Create Artifact",
+    "Improve Artifact Quest",
+    "Find Artifact",
+    "Reduce Spell Cost",
+    "Convert Domestic Religion",
+    "Convert Domestic Culture",
+    "Increase Stability",
+    "Increase Population",
+    "Reduce City Cost",
+    "Reduce District Cost",
+    "Reduce Wonder Cost",
+    "Build Traps",
+    "Heal Character",
+    "Convince Road Construction",
+    "Terraform Water",
+    "Terraform Land",
+    "Hunt Animal",
+    "Tame Animal",
+    "Seek Mythical Animal",
+    "Dig Hole",
+    "Map Area",
+    "Create Node",
+    "Gather Luxury Resources",
+    "Negotiate Alliance",
+    "Negotiate Non-Aggression Pact",
+    "Send Diplomatic Mission",
+    "Host Tournament",
+    "Espionage",
+    "Counter Espionage",
+    "Search for Mythical Artifact",
+    "Resist Disease",
+    "Increase Job Production",
+    "Reduce Job Consumption",
+    "Convert Foreign Religion",
+    "Convert Foreign Culture",
+    "Create Custom Building",
+    "Create Custom Government",
+    "Increase Progress Per Session",
+    "Increase Passive Expansion",
+    "Hold Festival",
+    "Reduce Stability Loss Chance",
+    "Increase Stability Gain Chance",
+    "Transfer a Pop",
+    "Increase Karma",
+    "Buff Mercenaries",
+    "Create a Spell",
+    "Increase Administration",
+    "Increase Diplomatic Relations",
+    "Change Law",
+    "Change Government",
+    "Start New Culture",
+    "Start New Religion",
+    "Make New Vassal",
+    "Change Temperament",
+    "Increase Vassal Compliance",
+    "Change Culture Trait",
+    "Change Religious Tenet",
+    "Gain Title",
+    "Upgrade Title",
+    "Bestow Title",
+    "Increase Import / Export slots",
+    "Invest in Nation",
+    "Increase Elderly Start Time",
+    "Assassinate Character",
+    "Duel Character",
+    "Gain Destiny",
+    "Increase Foreign Infamy",
+    "Decrease Infamy",
+    "Attempt Assimilation",
+    "Prepare for Future Roll",
+    "Find Spell Component",
+    "Invite to Market",
+    "Create Bandit Camp",
+    "Purchase Land",
+    "Steal Artifact",
+    "Prepare Defenses",
+    "Start Natural Disaster",
+    "Stop Natural Disaster",
+    "Write a Song",
+    "Change Character Trait",
+    "Gain Temporary Storage",
+    "Obliterate Ecosystem",
+    "Scout Nation",
+]
+
+
+@tree.command(
+    name="djinn-check",
+    description="Roll whether the djinn steals, a random djinn result and a d20 preview",
+)
+@app_commands.describe(steal_chance="Chance of stealing, as a percentage (20 = 20%)")
+@app_commands.rename(steal_chance="steal-chance")
+async def djinn_check(
+    interaction: discord.Interaction,
+    steal_chance: app_commands.Range[float, 0, 100],
+):
+    # random.random() is below 1, so 0% never steals and 100% always does.
+    stolen = random.random() * 100 < steal_chance
+    outcome = "Stolen" if stolen else "Not Stolen"
+    await interaction.response.send_message(
+        f"**{outcome}** ({steal_chance:g}% steal chance)\n"
+        f"Result: **{random.choice(DJINN_RESULTS)}**\n"
+        f"Djinn's Roll Preview: **{random.randint(1, 20)}**"
+    )
+
+
 # The site's public unit list (the war calculator's /api/units): every unit
 # with its era, type, class and base stats. Cached, keeping the last good
 # copy if the site can't be reached.
