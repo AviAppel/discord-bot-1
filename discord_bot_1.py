@@ -2518,6 +2518,71 @@ async def election(interaction: discord.Interaction, nation: str):
     await send_lines(interaction, reply)
 
 
+# /building: request adding a district or city to a nation, or removing one.
+# The site works out the resources to spend or refunded.
+BUILDINGS_PATH = "/api/buildings"
+BUILDING_NEEDS_SITE_UPDATE = (
+    "/building needs an update to the Path of Ages site that isn't live yet, so nothing was sent."
+)
+
+
+async def building_autocomplete(interaction: discord.Interaction, current: str):
+    _, data = await site_get(BUILDINGS_PATH, NATION_CACHE_SECONDS)
+    names = [n for n in data.get("buildings", []) if isinstance(n, str)]
+    return [app_commands.Choice(name=n[:100], value=n[:100]) for n in match_choices(names, current)]
+
+
+@tree.command(
+    name="building",
+    description="Request constructing or deconstructing a nation's building (a moderator must approve it)",
+)
+@app_commands.describe(
+    nation="The nation to change",
+    action="Construct a new building, or deconstruct one for a 25% refund",
+    building="The district or city (type to search)",
+)
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="Construct", value="construct"),
+        app_commands.Choice(name="Deconstruct", value="deconstruct"),
+    ]
+)
+@app_commands.autocomplete(nation=nation_autocomplete, building=building_autocomplete)
+async def building_command(
+    interaction: discord.Interaction,
+    nation: str,
+    action: app_commands.Choice[str],
+    building: str,
+):
+    payload = {
+        "user": str(interaction.user.id),
+        "nation": nation.strip(),
+        "action": action.value,
+        "building": building.strip(),
+    }
+    result = await post_request(interaction, f"{POA_BASE_URL}{BUILDINGS_PATH}", payload)
+    if result is None:
+        return
+    status, data = result
+
+    nation_text = discord.utils.escape_markdown(payload["nation"])
+    if status == 201 and data.get("change_id"):
+        name = discord.utils.escape_markdown(str(data.get("building") or payload["building"]))
+        lines = [
+            f"{interaction.user.mention} requested to {action.value} **{name}** in **{nation_text}**",
+            str(data.get("resources_line", "")),
+        ]
+        if data.get("note"):
+            lines.append(f"Note: {discord.utils.escape_markdown(data['note'])}")
+        lines.append(f"Pending moderator approval: <{POA_BASE_URL}/changes/item/{data['change_id']}>")
+        message = "\n".join(lines)
+    elif status == 405 or site_not_updated(status, data):
+        message = BUILDING_NEEDS_SITE_UPDATE
+    else:
+        message = request_failed_message(status, data, f"Building request for **{nation_text}**")
+    await interaction.followup.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
 if __name__ == "__main__":
     token = os.environ["DISCORD_BOT_TOKEN"]
     client.run(token)
