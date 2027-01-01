@@ -440,7 +440,60 @@ async def on_ready():
     await tree.sync()
 
 
-@tree.command(name="random", description="Pick a random resource or attribute")
+# /random's Nation Action category: each action and what it does.
+NATION_ACTIONS = {
+    "Centralize": (
+        "Nation may remove a number of territory hexes equal to their Rulership, "
+        "without suffering negative karma."
+    ),
+    "Draft": (
+        "Nation may recruit an amount of civilian units equal to their Rulership, "
+        "which may exceed unit cap; losing access to the same number of pops for "
+        "the session. These units disappear at the start of the next session."
+    ),
+    "Educate": (
+        "Character gains a random positive title with tier equal to half their "
+        "Rulership, rounded up."
+    ),
+    "Expand": (
+        "Nation gains a number of territory hexes equal to half their Rulership, "
+        "rounded up, adhering to expansion rules."
+    ),
+    "Focus": (
+        "Nation progress quest gains progress equal to a third of their Rulership, "
+        "rounded up."
+    ),
+    "Gather": (
+        "Nation gains a number of chosen non-research general resources equal to "
+        "half their Rulership, rounded up. This counts as gathering resources for "
+        "the purposes of abilities that increase the amount gathered."
+    ),
+    "New Tax": "Nation gains an amount of money equal to $20 (Per Era) * their Rulership.",
+    "Pacify": (
+        "Nation decreases their stability loss chance by an amount equal to 15% "
+        "times their Rulership."
+    ),
+    "Plan": (
+        "Nation gains a bonus to a specific mech-rp that session equal to their "
+        "Rulership; going away if unused."
+    ),
+    "Policy Change": (
+        "Nation may change one law without the loss of stability; if the law is "
+        "scaled, it may be moved a number of tiers equal to half their Rulership, "
+        "rounded up."
+    ),
+    "Reach": (
+        "Nation increases their diplomatic range for the session by an amount equal"
+        " to their Rulership."
+    ),
+    "Stabilize": (
+        "Nation increases their stability gain chance by an amount equal to 20% "
+        "times their Rulership."
+    ),
+}
+
+
+@tree.command(name="random", description="Pick a random resource, attribute or nation action")
 @app_commands.choices(
     category=[
         app_commands.Choice(
@@ -452,14 +505,26 @@ async def on_ready():
         app_commands.Choice(name="Resources: All", value="all"),
         app_commands.Choice(name="Attribute: Duel", value="attr_duel"),
         app_commands.Choice(name="Attribute: All", value="attr_all"),
+        app_commands.Choice(name="Nation Action", value="nation_action"),
     ]
 )
-@app_commands.describe(amount="How many resources to roll (1-100, default 1)")
+@app_commands.describe(amount="How many to roll (1-100, default 1)")
 async def random_command(
     interaction: discord.Interaction,
     category: app_commands.Choice[str],
     amount: app_commands.Range[int, 1, 100] = 1,
 ):
+    if category.value == "nation_action":
+        counts = collections.Counter(random.choices(list(NATION_ACTIONS), k=amount))
+        await interaction.response.send_message(
+            "\n".join(
+                f"**{name}**{f' ×{counts[name]}' if counts[name] > 1 else ''}: {effect}"
+                for name, effect in NATION_ACTIONS.items()
+                if name in counts
+            )
+        )
+        return
+
     resources = CATEGORIES[category.value]
     rolls = random.choices(resources, k=amount)
     counts = collections.Counter(rolls)
